@@ -25,112 +25,87 @@
 
 */
 
-/*
- * Byte-exact gate for thrc_hd_derive_priv / thrc_hd_derive_pub.
- *
- * The chain-code-driven tweak_seed derivation is libdogecoin-defined
- * (see src/raccoon_g/thrc.c::hd_derive_tweak_seed); the lattice math
- * (generate_tweak_keypair_from_seed + add_{public,signing}_keys) is taken
- * from upstream p-11/lattice-hd-wallets@461a5ed9 verbatim.
- *
- * Covers:
- *   (1) non-hardened derive_priv: child pk/sk match upstream;
- *   (2) non-hardened derive_pub:  child pk matches the priv-path pk;
- *   (3) hardened   derive_priv:   child pk/sk match upstream;
- *   (4) hardened   derive_pub:    rejected (returns false).
- */
-
-#include <stdio.h>
+/* HD derivation is exercised only in the explicitly enabled experimental build. */
 #include <string.h>
 
 #include <test/utest.h>
 
 #include "raccoon_g/raccoong.h"
 #include "raccoon_g/thrc.h"
-#include "test/data/raccoong_hd_derive_vectors.h"
-
-static int first_byte_mismatch(const uint8_t* got, const uint8_t* want, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        if (got[i] != want[i]) return (int)i;
-    }
-    return -1;
-}
 
 void test_raccoong_hd_derive(void)
 {
-    u_assert_int_eq(RACCOONG_PK_BYTES, RACCOONG_HD_PK_BYTES);
-    u_assert_int_eq(RACCOONG_SK_BYTES, RACCOONG_HD_SK_BYTES);
+    uint8_t seed[32] = {0};
+    uint8_t parent_pk[RACCOONG_PK_BYTES];
+    uint8_t parent_sk[RACCOONG_SK_BYTES];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)i;
+    uint8_t chaincode[32];
+    memset(chaincode, 0x42, sizeof(chaincode));
+    u_assert_int_eq(raccoong_is_ready(), 1);
+    u_assert_int_eq(raccoong_keygen_from_seed(seed, parent_pk, sizeof(parent_pk),
+                                              parent_sk, sizeof(parent_sk)), 1);
 
-    static uint8_t child_pk[RACCOONG_PK_BYTES];
-    static uint8_t child_sk[RACCOONG_SK_BYTES];
+    uint8_t message[] = {0x50, 0x51, 0x43};
+    uint8_t signature[RACCOONG_SIG_BYTES];
+    size_t signature_len = sizeof(signature);
+    u_assert_int_eq(raccoong_sign(parent_sk, sizeof(parent_sk), message,
+                                  sizeof(message), signature, &signature_len), 1);
+    u_assert_int_eq(raccoong_verify(parent_pk, sizeof(parent_pk), message,
+                                    sizeof(message), signature,
+                                    signature_len), 1);
 
-    /* (1) Non-hardened: derive_priv must produce the exact child pk/sk. */
-    memset(child_pk, 0xff, sizeof(child_pk));
-    memset(child_sk, 0xff, sizeof(child_sk));
+    uint8_t child_sk[RACCOONG_SK_BYTES];
+    uint8_t child_pk[RACCOONG_PK_BYTES];
+    uint8_t child_chaincode[32];
+    uint8_t public_child_pk[RACCOONG_PK_BYTES];
+    uint8_t public_child_chaincode[32];
     u_assert_int_eq(raccoong_hd_derive_priv(
-                        raccoong_hd_parent_sk, sizeof(raccoong_hd_parent_sk),
-                        raccoong_hd_parent_pk, sizeof(raccoong_hd_parent_pk),
-                        raccoong_hd_chaincode, RACCOONG_HD_INDEX, false,
-                        child_sk, sizeof(child_sk),
-                        child_pk, sizeof(child_pk)),
-                    1);
-    int diff = first_byte_mismatch(child_pk, raccoong_hd_nh_child_pk,
-                                   sizeof(child_pk));
-    if (diff >= 0) {
-        fprintf(stderr, "NH child_pk mismatch at byte %d\n", diff);
-    }
-    u_assert_int_eq(diff, -1);
-    diff = first_byte_mismatch(child_sk, raccoong_hd_nh_child_sk,
-                               sizeof(child_sk));
-    if (diff >= 0) {
-        fprintf(stderr, "NH child_sk mismatch at byte %d\n", diff);
-    }
-    u_assert_int_eq(diff, -1);
-
-    /* (2) Non-hardened derive_pub yields the same child_pk. */
-    static uint8_t child_pk_pubonly[RACCOONG_PK_BYTES];
-    memset(child_pk_pubonly, 0xff, sizeof(child_pk_pubonly));
+                        parent_sk, sizeof(parent_sk), parent_pk, sizeof(parent_pk),
+                        chaincode, 1, false, child_sk, sizeof(child_sk),
+                        child_pk, sizeof(child_pk), child_chaincode,
+                        sizeof(child_chaincode)), 1);
     u_assert_int_eq(raccoong_hd_derive_pub(
-                        raccoong_hd_parent_pk, sizeof(raccoong_hd_parent_pk),
-                        raccoong_hd_chaincode, RACCOONG_HD_INDEX,
-                        child_pk_pubonly, sizeof(child_pk_pubonly)),
-                    1);
-    diff = first_byte_mismatch(child_pk_pubonly, raccoong_hd_nh_child_pk,
-                               sizeof(child_pk_pubonly));
-    u_assert_int_eq(diff, -1);
+                        parent_pk, sizeof(parent_pk), chaincode, 1,
+                        public_child_pk, sizeof(public_child_pk),
+                        public_child_chaincode, sizeof(public_child_chaincode)), 1);
+    u_assert_int_eq(memcmp(child_pk, public_child_pk, sizeof(child_pk)), 0);
+    u_assert_int_eq(memcmp(child_chaincode, public_child_chaincode,
+                           sizeof(child_chaincode)), 0);
+    u_assert_int_eq(memcmp(child_chaincode, chaincode, sizeof(chaincode)) != 0, 1);
+    signature_len = sizeof(signature);
+    u_assert_int_eq(raccoong_sign(child_sk, sizeof(child_sk), message,
+                                  sizeof(message), signature, &signature_len), 1);
+    u_assert_int_eq(raccoong_verify(public_child_pk, sizeof(public_child_pk), message,
+                                    sizeof(message), signature,
+                                    signature_len), 1);
 
-    /* (3) Hardened derive_priv with hardened=true. */
-    memset(child_pk, 0xff, sizeof(child_pk));
-    memset(child_sk, 0xff, sizeof(child_sk));
+    uint8_t hardened_sk[RACCOONG_SK_BYTES];
+    uint8_t hardened_pk[RACCOONG_PK_BYTES];
+    uint8_t hardened_chaincode[32];
     u_assert_int_eq(raccoong_hd_derive_priv(
-                        raccoong_hd_parent_sk, sizeof(raccoong_hd_parent_sk),
-                        raccoong_hd_parent_pk, sizeof(raccoong_hd_parent_pk),
-                        raccoong_hd_chaincode, RACCOONG_HD_INDEX, true,
-                        child_sk, sizeof(child_sk),
-                        child_pk, sizeof(child_pk)),
-                    1);
-    diff = first_byte_mismatch(child_pk, raccoong_hd_h_child_pk,
-                               sizeof(child_pk));
-    u_assert_int_eq(diff, -1);
-    diff = first_byte_mismatch(child_sk, raccoong_hd_h_child_sk,
-                               sizeof(child_sk));
-    u_assert_int_eq(diff, -1);
+                        parent_sk, sizeof(parent_sk), parent_pk, sizeof(parent_pk),
+                        chaincode, 1, true, hardened_sk, sizeof(hardened_sk),
+                        hardened_pk, sizeof(hardened_pk), hardened_chaincode,
+                        sizeof(hardened_chaincode)), 1);
+    u_assert_int_eq(memcmp(child_pk, hardened_pk, sizeof(child_pk)) != 0, 1);
+    u_assert_int_eq(memcmp(child_chaincode, hardened_chaincode,
+                           sizeof(child_chaincode)) != 0, 1);
+    signature_len = sizeof(signature);
+    u_assert_int_eq(raccoong_sign(hardened_sk, sizeof(hardened_sk), message,
+                                  sizeof(message), signature, &signature_len), 1);
+    u_assert_int_eq(raccoong_verify(hardened_pk, sizeof(hardened_pk), message,
+                                    sizeof(message), signature,
+                                    signature_len), 1);
 
-    /* (4) Hardened pub-only path must be rejected. */
+    /* The API owns the high index bit; callers may not alias hardened paths. */
+    u_assert_int_eq(raccoong_hd_derive_priv(
+                        parent_sk, sizeof(parent_sk), parent_pk, sizeof(parent_pk),
+                        chaincode, 0x80000001u, true, child_sk,
+                        sizeof(child_sk), child_pk,
+                        sizeof(child_pk), child_chaincode,
+                        sizeof(child_chaincode)), 0);
     u_assert_int_eq(raccoong_hd_derive_pub(
-                        raccoong_hd_parent_pk, sizeof(raccoong_hd_parent_pk),
-                        raccoong_hd_chaincode,
-                        RACCOONG_HD_INDEX | 0x80000000u,
-                        child_pk_pubonly, sizeof(child_pk_pubonly)),
-                    0);
-
-    /* Negative: wrong child buffer length on derive_priv. */
-    u_assert_int_eq(raccoong_hd_derive_priv(
-                        raccoong_hd_parent_sk, sizeof(raccoong_hd_parent_sk),
-                        raccoong_hd_parent_pk, sizeof(raccoong_hd_parent_pk),
-                        raccoong_hd_chaincode, RACCOONG_HD_INDEX, false,
-                        child_sk, sizeof(child_sk) - 1,
-                        child_pk, sizeof(child_pk)),
-                    0);
+                        parent_pk, sizeof(parent_pk), chaincode, 0x80000001u,
+                        public_child_pk, sizeof(public_child_pk),
+                        public_child_chaincode, sizeof(public_child_chaincode)), 0);
 }

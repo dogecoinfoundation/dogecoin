@@ -3,6 +3,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+import ast
 import importlib.util
 import os
 import sys
@@ -20,6 +21,20 @@ SPEC.loader.exec_module(MODULE)
 
 
 class PqcTestnetCheckpointScanTests(unittest.TestCase):
+    def test_scanner_is_not_registered_as_rpc_test(self) -> None:
+        runner_path = os.path.join(REPO_ROOT, "qa", "pull-tester", "rpc-tests.py")
+        with open(runner_path, encoding="utf-8") as runner_file:
+            tree = ast.parse(runner_file.read())
+        suites = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if node.targets[0].id in ("testScripts", "testScriptsExt"):
+                    suites[node.targets[0].id] = ast.literal_eval(node.value)
+        self.assertEqual(set(suites), {"testScripts", "testScriptsExt"})
+        self.assertIn("pqc_testnet_checkpoint_scan_test.py", suites["testScripts"])
+        for suite in suites.values():
+            self.assertNotIn("pqc_testnet_checkpoint_scan.py", suite)
+
     def test_compute_script_matches_known_vector(self) -> None:
         script_hex = MODULE.compute_pqc_script("falcon512", "aa55", "bb66")
         self.assertEqual(

@@ -13,6 +13,8 @@
 #include "support/experimental.h"
 #endif
 
+#include <string>
+
 class uint256;
 
 const unsigned int WALLET_CRYPTO_KEY_SIZE = 32;
@@ -86,11 +88,14 @@ private:
     bool fKeySet;
 
     int BytesToKeySHA512AES(const std::vector<unsigned char>& chSalt, const SecureString& strKeyData, int count, unsigned char *key,unsigned char *iv) const;
+    bool ComputeAuthenticatedTag(const std::string& context, const std::vector<unsigned char>& ciphertext, unsigned char tag[32]) const;
 
 public:
     bool SetKeyFromPassphrase(const SecureString &strKeyData, const std::vector<unsigned char>& chSalt, const unsigned int nRounds, const unsigned int nDerivationMethod);
     bool Encrypt(const CKeyingMaterial& vchPlaintext, std::vector<unsigned char> &vchCiphertext) const;
     bool Decrypt(const std::vector<unsigned char>& vchCiphertext, CKeyingMaterial& vchPlaintext) const;
+    bool EncryptAuthenticated(const CKeyingMaterial& plaintext, const std::string& context, std::vector<unsigned char>& ciphertext) const;
+    bool DecryptAuthenticated(const std::vector<unsigned char>& ciphertext, const std::string& context, CKeyingMaterial& plaintext) const;
     bool SetKey(const CKeyingMaterial& chNewKey, const std::vector<unsigned char>& chNewIV);
 
     void CleanKey()

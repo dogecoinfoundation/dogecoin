@@ -17,6 +17,9 @@
 
 #include "base58.h"
 #include "keystore.h"
+#if ENABLE_LIBOQS
+#include "script/interpreter.h"
+#endif
 #include "script/standard.h"
 #if ENABLE_LIBOQS
 #include "pqc/pqc_commitment.h"
@@ -34,7 +37,10 @@ EXPERIMENTAL_FEATURE
 #include "wallet/walletdb.h" // for BackupWallet
 #include "utilstrencodings.h"
 
+#include <algorithm>
 #include <stdint.h>
+#include <limits>
+#include <set>
 
 #include <QDebug>
 #include <QSet>
@@ -263,14 +269,27 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
         // Add P2SH carrier output(s) when carrier mode is enabled
 #if ENABLE_LIBOQS
         if (rcp.pqcCarrierMode) {
-            CScript carrierScriptPubKey;
-            if (PQCBuildCarrierScriptPubKey(carrierScriptPubKey)) {
-                // One carrier output per part needed (1 DOGE each to avoid dust rejection)
-                uint8_t parts = rcp.pqcCarrierParts > 0 ? rcp.pqcCarrierParts : 1;
-                for (uint8_t p = 0; p < parts; ++p) {
-                    CRecipient carrierRecipient = {carrierScriptPubKey, 100000000, false};
-                    vecSend.push_back(carrierRecipient);
+            PQCCommitmentType pqcType;
+            const std::vector<unsigned char> pubkey = ParseHex(rcp.pqcPublicKeyHex.toStdString());
+            const std::vector<unsigned char> signature = ParseHex(rcp.pqcSignatureHex.toStdString());
+            const std::vector<unsigned char> senderPubkey = ParseHex(rcp.pqcSenderPubKeyHex.toStdString());
+            const uint8_t parts = rcp.pqcCarrierParts;
+            if (!ParsePQCCommitmentType(rcp.pqcAlgorithm.toStdString(), pqcType) ||
+                pubkey.empty() || signature.empty() || senderPubkey.size() != 33 ||
+                parts == 0 || PQCCarrierPartsNeeded(pubkey.size() + signature.size()) != parts) {
+                return InvalidAmount;
+            }
+            for (uint8_t part = 0; part < parts; ++part) {
+                CScript redeemScript;
+                if (!PQCBuildCarrierPartRedeemScriptV2(
+                        pqcType, pubkey, signature, part, rcp.pqcRestoreIndex,
+                        senderPubkey, redeemScript)) {
+                    return InvalidAmount;
                 }
+                const CScript carrierScriptPubKey =
+                    GetScriptForDestination(CScriptID(redeemScript));
+                vecSend.push_back({carrierScriptPubKey, PQC_CARRIER_OUTPUT_VALUE, false});
+                total += PQC_CARRIER_OUTPUT_VALUE;
             }
         }
 #endif
@@ -331,8 +350,38 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
 }
 
 #if ENABLE_LIBOQS
+void WalletModel::notifyPqcWalletLocked()
+{
+    ++pqcLockEpochCounter;
+    Q_EMIT pqcWalletLocked();
+}
+
+CReserveKey* WalletModel::newPqcChangeReservation()
+{
+    return new CReserveKey(wallet);
+}
+
+bool WalletModel::savePqcRevealData(const std::string& txid, const std::string& data)
+{
+    LOCK(wallet->cs_wallet);
+    if (wallet->strWalletFile.empty() || !wallet->vchDefaultKey.IsValid()) return false;
+    const CTxDestination dest = wallet->vchDefaultKey.GetID();
+    const std::string key = "pqc_reveal_" + txid;
+    std::string existing;
+    if (wallet->GetDestData(dest, key, &existing)) return existing == data;
+    try {
+        if (!CWalletDB(wallet->strWalletFile).WriteDestData(CBitcoinAddress(dest).ToString(), key, data))
+            return false;
+    } catch (const std::exception& e) {
+        LogPrintf("PQC reveal metadata write failed: %s\n", e.what());
+        return false;
+    }
+    return wallet->LoadDestData(dest, key, data);
+}
+
 bool WalletModel::prepareBaseTransaction(const QList<SendCoinsRecipient>& recipients,
                                           const CCoinControl *coinControl,
+                                          CReserveKey& reserveKey,
                                           CMutableTransaction& txBase_out,
                                           CScript& scriptPubKeyForInput0_out,
                                           CAmount& input0Amount_out,
@@ -342,6 +391,8 @@ bool WalletModel::prepareBaseTransaction(const QList<SendCoinsRecipient>& recipi
                                           CTxDestination& changeAddr_out,
                                           int& nChangePosRet_out,
                                           uint32_t& nLockTimeRet_out,
+                                          uint8_t& restoreIndex_out,
+                                          std::vector<unsigned char>& senderPubkey_out,
                                           PQCCommitmentType pqcType,
                                           uint8_t carrierParts,
                                           bool carrierMode)
@@ -374,11 +425,12 @@ bool WalletModel::prepareBaseTransaction(const QList<SendCoinsRecipient>& recipi
 
     // Add carrier outputs (1 DOGE each) if carrier mode is enabled
     if (carrierMode && carrierParts > 0) {
-        CScript carrierScriptPubKey;
-        if (PQCBuildCarrierScriptPubKey(carrierScriptPubKey)) {
-            for (uint8_t p = 0; p < carrierParts; ++p) {
-                vecSend.push_back({carrierScriptPubKey, 100000000, false}); // 1 DOGE
-            }
+        CScript placeholderRedeem;
+        placeholderRedeem << OP_TRUE;
+        const CScript carrierScriptPubKey =
+            GetScriptForDestination(CScriptID(placeholderRedeem));
+        for (uint8_t p = 0; p < carrierParts; ++p) {
+            vecSend.push_back({carrierScriptPubKey, PQC_CARRIER_OUTPUT_VALUE, false});
         }
     }
 
@@ -387,20 +439,18 @@ bool WalletModel::prepareBaseTransaction(const QList<SendCoinsRecipient>& recipi
     CWalletTx wtxDummy;
     wtxDummy.fTimeReceivedIsTxTime = true;
     wtxDummy.BindWallet(wallet);
-    CReserveKey reserveKey(wallet);
     // Seed the change position from the caller's CoinControl hint (if any),
     // so successive calls (resolving the final carrier part count) can
     // converge on a stable change layout that the real TX_C can reuse.
-    int nChangePosRet = (coinControl && coinControl->nChangePosition >= 0)
-                        ? coinControl->nChangePosition : -1;
+    int nChangePosRet = carrierMode
+                        ? static_cast<int>(recipients.size())
+                        : (coinControl && coinControl->nChangePosition >= 0)
+                            ? coinControl->nChangePosition : -1;
     std::string strFailReason;
 
     // Create unsigned transaction (sign=false) to get TX_C structure
     bool fCreated = wallet->CreateTransaction(vecSend, wtxDummy, reserveKey, nFeeRet_out,
                                                nChangePosRet, strFailReason, coinControl, false);
-    // Keep the reserve key so the same change address is available for later
-    reserveKey.KeepKey();
-
     if (!fCreated) {
         error_out = QString::fromStdString(strFailReason);
         return false;
@@ -452,12 +502,108 @@ bool WalletModel::prepareBaseTransaction(const QList<SendCoinsRecipient>& recipi
     scriptPubKeyForInput0_out = it->second.tx->vout[prevout0.n].scriptPubKey;
     input0Amount_out = it->second.tx->vout[prevout0.n].nValue;
 
-    // Reconstruct TX_BASE from the unsigned TX_C using the BIP spec approach:
-    // strip OP_RETURN + carriers, restore carrier cost to vout[0]
+    // The final carrier outputs have unique per-part scripts. This template
+    // uses a unique P2SH placeholder so its output positions can be removed
+    // before signing TX_BASE.
     CAmount carrierCost = 0;
-    if (!PQCReconstructTxBase(*wtxDummy.tx, txBase_out, carrierCost)) {
-        error_out = tr("Failed to reconstruct TX_BASE from TX_C");
+    CScript placeholderRedeem;
+    placeholderRedeem << OP_TRUE;
+    const CScript placeholderCarrierScript =
+        GetScriptForDestination(CScriptID(placeholderRedeem));
+    const auto finalOutputIndex = [nChangePosRet](uint32_t originalIndex) {
+        return originalIndex +
+            (nChangePosRet >= 0 && static_cast<uint32_t>(nChangePosRet) <= originalIndex ? 1U : 0U);
+    };
+    const uint32_t commitmentIndex =
+        finalOutputIndex(static_cast<uint32_t>(recipients.size()));
+    if (commitmentIndex >= wtxDummy.tx->vout.size() ||
+        wtxDummy.tx->vout[commitmentIndex].scriptPubKey != dummyCommitScript) {
+        error_out = tr("Transaction template has an invalid commitment output position");
         return false;
+    }
+    std::vector<uint32_t> carrierIndices;
+    for (uint8_t part = 0; part < (carrierMode ? carrierParts : 0); ++part) {
+        const uint32_t carrierIndex = finalOutputIndex(
+            static_cast<uint32_t>(recipients.size()) + 1 + part);
+        if (carrierIndex >= wtxDummy.tx->vout.size() ||
+            wtxDummy.tx->vout[carrierIndex].scriptPubKey != placeholderCarrierScript) {
+            error_out = tr("Transaction template has an invalid carrier output position");
+            return false;
+        }
+        carrierIndices.push_back(carrierIndex);
+        if (carrierCost > MAX_MONEY - wtxDummy.tx->vout[carrierIndex].nValue) {
+            error_out = tr("Carrier output value exceeds the monetary limit");
+            return false;
+        }
+        carrierCost += wtxDummy.tx->vout[carrierIndex].nValue;
+    }
+    if (carrierIndices.size() != (carrierMode ? carrierParts : 0)) {
+        error_out = tr("Transaction template has an incomplete commitment or carrier layout");
+        return false;
+    }
+
+    CMutableTransaction reconstructed;
+    reconstructed.nVersion = wtxDummy.tx->nVersion;
+    reconstructed.nLockTime = wtxDummy.tx->nLockTime;
+    for (const CTxIn& input : wtxDummy.tx->vin) {
+        reconstructed.vin.emplace_back(input.prevout, CScript(), input.nSequence);
+    }
+    uint32_t originalRestoreIndex = nChangePosRet >= 0
+        ? static_cast<uint32_t>(nChangePosRet) : 0;
+    if (originalRestoreIndex >= wtxDummy.tx->vout.size()) {
+        error_out = tr("Transaction template has an invalid restore output");
+        return false;
+    }
+    uint32_t restoreIndex = 0;
+    for (uint32_t i = 0; i < originalRestoreIndex; ++i) {
+        if (i != commitmentIndex &&
+            !std::binary_search(carrierIndices.begin(), carrierIndices.end(), i)) {
+            ++restoreIndex;
+        }
+    }
+    for (uint32_t i = 0; i < wtxDummy.tx->vout.size(); ++i) {
+        if (i == commitmentIndex ||
+            std::binary_search(carrierIndices.begin(), carrierIndices.end(), i)) {
+            continue;
+        }
+        reconstructed.vout.push_back(wtxDummy.tx->vout[i]);
+    }
+    if (restoreIndex >= reconstructed.vout.size() || restoreIndex > 0xFF) {
+        error_out = tr("Transaction template has no valid TX_BASE restore output");
+        return false;
+    }
+    CTxOut& restoreOutput = reconstructed.vout[restoreIndex];
+    if (carrierCost > MAX_MONEY - restoreOutput.nValue ||
+        !MoneyRange(restoreOutput.nValue + carrierCost)) {
+        error_out = tr("Restored carrier value exceeds the monetary limit");
+        return false;
+    }
+    restoreOutput.nValue += carrierCost;
+    txBase_out = std::move(reconstructed);
+    restoreIndex_out = static_cast<uint8_t>(restoreIndex);
+
+    senderPubkey_out.clear();
+    if (carrierMode) {
+        txnouttype input0Type;
+        std::vector<std::vector<unsigned char>> input0Solutions;
+        if (!Solver(scriptPubKeyForInput0_out, input0Type, input0Solutions) ||
+            input0Type != TX_PUBKEYHASH) {
+            error_out = tr("The first transaction input must be P2PKH");
+            return false;
+        }
+        CTxDestination input0Destination;
+        if (!ExtractDestination(scriptPubKeyForInput0_out, input0Destination)) {
+            error_out = tr("Unable to identify the public key for the first transaction input");
+            return false;
+        }
+        const CKeyID* input0KeyId = boost::get<CKeyID>(&input0Destination);
+        CPubKey senderPubkey;
+        if (!input0KeyId || !wallet->GetPubKey(*input0KeyId, senderPubkey) ||
+            !senderPubkey.IsValid() || !senderPubkey.IsCompressed()) {
+            error_out = tr("The first transaction input must use a wallet-owned compressed public key");
+            return false;
+        }
+        senderPubkey_out.assign(senderPubkey.begin(), senderPubkey.end());
     }
 
     return true;
@@ -522,65 +668,150 @@ bool WalletModel::sendCarrierTx(const CTransaction& txc,
                                  PQCCommitmentType pqcType,
                                  const std::vector<unsigned char>& pubkey,
                                  const std::vector<unsigned char>& signature,
+                                 uint8_t restoreIndex,
+                                 const std::vector<unsigned char>& senderPubkey,
                                  uint256& txr_txid_out,
                                  QString& error_out)
 {
-    // Step 1: Find ALL P2SH carrier outputs in TX_C
-    CScript carrierScriptPubKey;
-    if (!PQCBuildCarrierScriptPubKey(carrierScriptPubKey)) {
-        error_out = tr("Failed to build carrier scriptPubKey");
+    const uint8_t partsNeeded = PQCCarrierPartsNeeded(pubkey.size() + signature.size());
+    if (partsNeeded == 0 || senderPubkey.size() != 33) {
+        error_out = tr("Invalid PQC payload or sender public key");
         return false;
     }
 
-    std::vector<std::pair<int, CAmount> > carrierOutputs; // (index, value)
-    for (unsigned int i = 0; i < txc.vout.size(); ++i) {
-        if (txc.vout[i].scriptPubKey == carrierScriptPubKey) {
-            carrierOutputs.push_back(std::make_pair(static_cast<int>(i), txc.vout[i].nValue));
+    const CPubKey senderPublicKey(senderPubkey.begin(), senderPubkey.end());
+    if (!senderPublicKey.IsValid() || !senderPublicKey.IsCompressed()) {
+        error_out = tr("Invalid compressed sender public key");
+        return false;
+    }
+
+    struct CarrierOutput {
+        uint32_t index;
+        CAmount value;
+        CScript redeemScript;
+    };
+    std::vector<CarrierOutput> carrierOutputs;
+    std::set<uint32_t> usedOutputIndices;
+    for (uint8_t part = 0; part < partsNeeded; ++part) {
+        CScript redeemScript;
+        if (!PQCBuildCarrierPartRedeemScriptV2(
+                pqcType, pubkey, signature, part, restoreIndex, senderPubkey, redeemScript)) {
+            error_out = tr("Failed to build version-2 carrier redeem script");
+            return false;
         }
-    }
-    if (carrierOutputs.empty()) {
-        error_out = tr("No P2SH carrier output found in TX_C");
-        return false;
+        const CScript carrierScriptPubKey =
+            GetScriptForDestination(CScriptID(redeemScript));
+        uint32_t foundIndex = std::numeric_limits<uint32_t>::max();
+        for (uint32_t i = 0; i < txc.vout.size(); ++i) {
+            if (txc.vout[i].scriptPubKey != carrierScriptPubKey) continue;
+            if (foundIndex != std::numeric_limits<uint32_t>::max()) {
+                error_out = tr("TX_C contains duplicate carrier outputs for a part");
+                return false;
+            }
+            foundIndex = i;
+        }
+        if (foundIndex == std::numeric_limits<uint32_t>::max() ||
+            !usedOutputIndices.insert(foundIndex).second) {
+            error_out = tr("TX_C is missing a unique carrier output for part %1").arg(part);
+            return false;
+        }
+        carrierOutputs.push_back({foundIndex, txc.vout[foundIndex].nValue, redeemScript});
     }
 
-    // Step 2: Compute number of carrier parts needed
-    size_t payloadSize = pubkey.size() + signature.size();
-    uint8_t partsNeeded = PQCCarrierPartsNeeded(payloadSize);
-    if (partsNeeded == 0) {
-        error_out = tr("Invalid PQC payload size");
-        return false;
-    }
-
-    if (static_cast<size_t>(partsNeeded) > carrierOutputs.size()) {
-        error_out = tr("TX_C has %1 carrier output(s) but %2 needed for payload")
-            .arg(carrierOutputs.size()).arg(partsNeeded);
-        return false;
-    }
-
-    // Step 3: Build TX_R as a raw transaction with one input per carrier part
     CMutableTransaction txr;
     txr.nVersion = 1;
     txr.nLockTime = 0;
 
     CAmount totalCarrierValue = 0;
     for (uint8_t p = 0; p < partsNeeded; ++p) {
-        CTxIn carrierInput(COutPoint(txc.GetHash(), carrierOutputs[p].first), CScript(), CTxIn::SEQUENCE_FINAL);
+        CTxIn carrierInput(COutPoint(txc.GetHash(), carrierOutputs[p].index),
+                           CScript(), CTxIn::SEQUENCE_FINAL);
         txr.vin.push_back(carrierInput);
-        totalCarrierValue += carrierOutputs[p].second;
+        if (carrierOutputs[p].value < 0 ||
+            totalCarrierValue > MAX_MONEY - carrierOutputs[p].value) {
+            error_out = tr("Carrier output value exceeds the monetary limit");
+            return false;
+        }
+        totalCarrierValue += carrierOutputs[p].value;
     }
 
-    // Step 4: Build carrier scriptSig for each part
+    // Install maximum-size placeholder signatures to calculate a conservative fee.
+    std::vector<unsigned char> placeholderSignature(73, 1);
+    placeholderSignature.back() = SIGHASH_ALL;
     for (uint8_t p = 0; p < partsNeeded; ++p) {
         CScript carrierScriptSig;
-        if (!PQCBuildCarrierPartScriptSig(pqcType, pubkey, signature, p, carrierScriptSig)) {
-            error_out = tr("Failed to build carrier scriptSig for part %1").arg(p);
+        if (!PQCBuildCarrierPartScriptSigV2(
+                pqcType, pubkey, signature, p, restoreIndex, senderPubkey,
+                placeholderSignature, carrierScriptSig)) {
+            error_out = tr("Failed to build version-2 carrier scriptSig for part %1").arg(p);
             return false;
         }
         txr.vin[p].scriptSig = carrierScriptSig;
     }
 
-    // Step 5: Estimate fee and set output
-    // Get a change address from the wallet first (to estimate full tx size)
+    CTransactionRef previousTx;
+    CKey senderKey;
+    {
+        LOCK(wallet->cs_wallet);
+        if (txc.vin.empty()) {
+            error_out = tr("TX_C has no inputs");
+            return false;
+        }
+        const COutPoint& prevout = txc.vin[0].prevout;
+        const auto parent = wallet->mapWallet.find(prevout.hash);
+        if (parent == wallet->mapWallet.end() || prevout.n >= parent->second.tx->vout.size()) {
+            error_out = tr("Unable to load TX_C input 0 prevout");
+            return false;
+        }
+        CTxDestination destination;
+        if (!ExtractDestination(parent->second.tx->vout[prevout.n].scriptPubKey, destination)) {
+            error_out = tr("TX_C input 0 is not a supported sender key output");
+            return false;
+        }
+        const CKeyID* keyId = boost::get<CKeyID>(&destination);
+        CPubKey walletPubkey;
+        if (!keyId || !wallet->GetPubKey(*keyId, walletPubkey) ||
+            walletPubkey != senderPublicKey || !wallet->GetKey(*keyId, senderKey)) {
+            error_out = tr("TX_C input 0 key does not match the carrier sender key");
+            return false;
+        }
+        previousTx = parent->second.tx;
+    }
+
+    // Reconstruct and verify the PQC signature locally before attempting to
+    // publish a reveal. Consensus validation only checks the sender's P2SH spend.
+    PQCCommitmentType reconstructedType;
+    PQCCarrierHeader carrierHeader;
+    std::vector<unsigned char> reconstructedPubkey, reconstructedSignature;
+    CMutableTransaction txBaseMutable;
+    CAmount carrierCost = 0;
+    if (!PQCVerifyAndReconstructTxBaseV2(
+            txc, CTransaction(txr), reconstructedType, carrierHeader,
+            reconstructedPubkey, reconstructedSignature, txBaseMutable, carrierCost) ||
+        reconstructedType != pqcType || reconstructedPubkey != pubkey ||
+        reconstructedSignature != signature || txBaseMutable.vin.empty() ||
+        carrierHeader.restore_index != restoreIndex || carrierCost != totalCarrierValue) {
+        error_out = tr("TX_BASE reconstruction did not match the PQC commitment payload");
+        return false;
+    }
+    const COutPoint& txcPrevout = txc.vin[0].prevout;
+    if (!previousTx || txcPrevout.n >= previousTx->vout.size()) {
+        error_out = tr("Unable to resolve TX_C input 0 prevout");
+        return false;
+    }
+    const CTxOut& txcPrevoutOutput = previousTx->vout[txcPrevout.n];
+    const uint256 pqcSighash = SignatureHash(
+        txcPrevoutOutput.scriptPubKey, CTransaction(txBaseMutable), 0,
+        SIGHASH_ALL, txcPrevoutOutput.nValue, SIGVERSION_BASE);
+    const bool pqcSignatureValid = pqcType == PQCCommitmentType::DILITHIUM2
+        ? PQCVerifyCommitmentV1(pubkey, pqcSighash.begin(), 32, signature)
+        : PQCVerify(pqcType, pubkey, pqcSighash.begin(), 32, signature);
+    if (!pqcSignatureValid) {
+        error_out = tr("PQC reveal signature does not verify against reconstructed TX_BASE");
+        return false;
+    }
+
+    // Estimate fee and set output value.
     CPubKey changePubKey;
     {
         LOCK(wallet->cs_wallet);
@@ -592,7 +823,6 @@ bool WalletModel::sendCarrierTx(const CTransaction& txc,
     CScript changeScript = GetScriptForDestination(changePubKey.GetID());
     txr.vout.push_back(CTxOut(0, changeScript)); // placeholder value
 
-    // Serialize to estimate size
     CTransaction txrTemp(txr);
     unsigned int txrSize = ::GetSerializeSize(txrTemp, SER_NETWORK, PROTOCOL_VERSION);
     CAmount fee = static_cast<CAmount>(txrSize) * PQC_CARRIER_FEE_RATE;
@@ -605,7 +835,26 @@ bool WalletModel::sendCarrierTx(const CTransaction& txc,
     }
     txr.vout[0].nValue = outputValue;
 
-    // Step 6: Submit to mempool and relay
+    for (uint8_t p = 0; p < partsNeeded; ++p) {
+        const uint256 sighash = SignatureHash(
+            carrierOutputs[p].redeemScript, CTransaction(txr), p, SIGHASH_ALL,
+            carrierOutputs[p].value, SIGVERSION_BASE);
+        std::vector<unsigned char> senderSignature;
+        if (!senderKey.Sign(sighash, senderSignature)) {
+            error_out = tr("Failed to sign TX_R input %1").arg(p);
+            return false;
+        }
+        senderSignature.push_back(static_cast<unsigned char>(SIGHASH_ALL));
+        CScript carrierScriptSig;
+        if (!PQCBuildCarrierPartScriptSigV2(
+                pqcType, pubkey, signature, p, restoreIndex, senderPubkey,
+                senderSignature, carrierScriptSig)) {
+            error_out = tr("Failed to build signed TX_R input %1").arg(p);
+            return false;
+        }
+        txr.vin[p].scriptSig = carrierScriptSig;
+    }
+
     CTransactionRef txrRef = MakeTransactionRef(std::move(txr));
     txr_txid_out = txrRef->GetHash();
 
@@ -728,6 +977,10 @@ bool WalletModel::backupWallet(const QString &filename)
 static void NotifyKeyStoreStatusChanged(WalletModel *walletmodel, CCryptoKeyStore *wallet)
 {
     qDebug() << "NotifyKeyStoreStatusChanged";
+#if ENABLE_LIBOQS
+    if (wallet->IsCrypted() && wallet->IsLocked())
+        walletmodel->notifyPqcWalletLocked();
+#endif
     QMetaObject::invokeMethod(walletmodel, "updateStatus", Qt::QueuedConnection);
 }
 
@@ -999,6 +1252,17 @@ bool WalletModel::saveWalletMeta(const std::string &key, const std::string &valu
         Q_EMIT walletMetaChanged(QString::fromStdString(key));
     }
     return ok;
+}
+
+bool WalletModel::replaceWalletMeta(const std::string &key, const std::string &expected,
+                                    const std::string &value)
+{
+    LOCK(wallet->cs_wallet);
+    if (!wallet->vchDefaultKey.IsValid()) return false;
+    const CTxDestination dest = wallet->vchDefaultKey.GetID();
+    if (!wallet->ReplaceDestData(dest, key, expected, value)) return false;
+    Q_EMIT walletMetaChanged(QString::fromStdString(key));
+    return true;
 }
 
 std::vector<std::pair<std::string, std::string>> WalletModel::listWalletMetaWithPrefix(const std::string &prefix) const

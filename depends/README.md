@@ -86,7 +86,8 @@ The following can be set when running make: make FOO=bar
     NO_QT: Don't download/build/cache qt and its dependencies
     NO_WALLET: Don't download/build/cache libs needed to enable the wallet
     NO_UPNP: Don't download/build/cache packages needed for enabling upnp
-    NO_PQC: Don't download/build/cache packages needed for optional PQC tooling
+    PQC: Set to 1 to download/build/cache liboqs for optional PQC support (default off)
+    NO_PQC: If non-empty, omit liboqs even when PQC=1
     RACCOON_G: Set to 'y' to build GMP and MPFR for the in-tree Raccoon-G-44 port (src/raccoon_g/)
     DEBUG: disable some optimizations and enable more runtime checking
     HOST_ID_SALT: Optional salt to use when generating host package ids
@@ -101,6 +102,16 @@ Additional targets:
     download-osx: run 'make download-osx' to fetch all sources needed for osx builds
     download-win: run 'make download-win' to fetch all sources needed for win builds
     download-linux: run 'make download-linux' to fetch all sources needed for linux builds
+
+For a liboqs-enabled build, install CMake and build the dependencies with
+`make PQC=1`, then configure Dogecoin with the depends prefix and
+`--enable-experimental --enable-c++14 --with-liboqs`. Add `RACCOON_G=y` to the
+depends command and `--with-raccoon-g` to configure for Raccoon-G. Changing
+dependency options and rebuilding replaces the host prefix with the newly
+selected packages; rebuild it with `PQC=1` before configuring with liboqs.
+`--with-raccoon-g` also enables liboqs and requires compiler support for
+`__uint128_t`; unsupported targets fail at configure time.
+The download targets also honor `PQC=1` and `RACCOON_G=y`.
 
 ### Other documentation
 

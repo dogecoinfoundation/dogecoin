@@ -40,6 +40,8 @@
 
 #include "shake256.h"
 
+#include <dogecoin/mem.h>
+
 #include <string.h>
 
 /* Keccak round constants. */
@@ -196,6 +198,11 @@ void shake256_squeeze(shake256_ctx* ctx, uint8_t* out, size_t len)
     }
 }
 
+void shake256_clear(shake256_ctx* ctx)
+{
+    if (ctx) dogecoin_mem_zero(ctx, sizeof(*ctx));
+}
+
 /** @brief One-shot SHAKE256: hash `in` to `out_len` bytes. */
 void shake256(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
 {
@@ -204,6 +211,7 @@ void shake256(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
     shake256_absorb(&ctx, in, in_len);
     shake256_finalize(&ctx);
     shake256_squeeze(&ctx, out, out_len);
+    shake256_clear(&ctx);
 }
 
 /*
@@ -271,6 +279,11 @@ void shake128_squeeze(shake128_ctx* ctx, uint8_t* out, size_t len)
     }
 }
 
+void shake128_clear(shake128_ctx* ctx)
+{
+    if (ctx) dogecoin_mem_zero(ctx, sizeof(*ctx));
+}
+
 /** @brief One-shot SHAKE128: hash `in` to `out_len` bytes. */
 void shake128(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
 {
@@ -279,4 +292,5 @@ void shake128(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
     shake128_absorb(&ctx, in, in_len);
     shake128_finalize(&ctx);
     shake128_squeeze(&ctx, out, out_len);
+    shake128_clear(&ctx);
 }

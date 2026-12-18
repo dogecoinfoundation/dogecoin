@@ -94,14 +94,15 @@ dogecoin_bool thrc_sign(const uint8_t* sk, size_t sk_len,
                         uint8_t* sig_out, size_t* sig_len_inout);
 
 /*
- * `thrc_sign_with_random` - deterministic signing for byte-exact KAT.
+ * `thrc_sign_with_random` - deterministic test-only signing for byte-exact KAT.
  *
  * Equivalent to `thrc_sign` but takes a caller-supplied 32-byte master
  * randomness blob (`master_random`) instead of pulling from the
  * libdogecoin RNG.  Mirrors upstream `ThRc_Core.plain_sign(vk, sk, mu)`
  * where the `random_bytes(kg_sz)` call is replaced by a deterministic
- * source.  Used by the byte-exact KAT in `test/raccoong_sign_tests.c`;
- * production callers should prefer `thrc_sign`.
+ * source. Used only by the byte-exact KAT in `test/raccoong_sign_tests.c`;
+ * production callers must use `thrc_sign`, which binds fresh randomness to
+ * the key and message before deriving the Gaussian-sampler seed.
  */
 dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
                                     const uint8_t* msg, size_t msg_len,
@@ -113,33 +114,27 @@ dogecoin_bool thrc_verify(const uint8_t* pk, size_t pk_len,
                           const uint8_t* sig, size_t sig_len);
 
 /*
- * Thread safety note for the HD derivation routines below: the per-call
- * scratch for secret-key polynomials in these routines is heap-allocated
- * and wiped on every exit, so the HD derive wrappers do not themselves
- * leak parent-secret material across concurrent calls on different
- * (parent_sk, parent_pk) pairs.
- *
- * However, these routines internally invoke `raccoong_keygen_t_with_aseed`
- * (and, for verification paths, the keygen / sign primitives in this
- * translation unit) which still use file-scope `static polyr` scratch for
- * lattice keygen and signing state. As a result the guarantee above only
- * holds provided no other thread is concurrently calling any other thrc
- * primitive (HD derive, keygen, sign, or verify) in this process. Callers
- * that may run thrc primitives from multiple threads MUST serialize all
- * such calls with an external lock; the same applies to any shared output
- * buffer.
+ * Polynomial and bound-check scratch is per-call, with no mutable
+ * file-scope buffers. Independent invocations therefore do not race on
+ * internal scratch; callers must still avoid sharing input/output buffers.
  */
+/* Derive a child keypair and return its 32-byte chaincode. */
 dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
                                   const uint8_t* parent_pk, size_t parent_pk_len,
                                   const uint8_t chaincode[32],
                                   uint32_t index, dogecoin_bool hardened,
                                   uint8_t* child_sk_out, size_t child_sk_len,
-                                  uint8_t* child_pk_out, size_t child_pk_len);
+                                  uint8_t* child_pk_out, size_t child_pk_len,
+                                  uint8_t* child_chaincode_out,
+                                  size_t child_chaincode_len);
 
+/* Non-hardened public derivation, matching the reference's additive scheme. */
 dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                  const uint8_t chaincode[32],
                                  uint32_t index,
-                                 uint8_t* child_pk_out, size_t child_pk_len);
+                                 uint8_t* child_pk_out, size_t child_pk_len,
+                                 uint8_t* child_chaincode_out,
+                                 size_t child_chaincode_len);
 
 /*
  * `_xof_sample_q` — uniform Z_q rejection sampler.  1:1 port of upstream

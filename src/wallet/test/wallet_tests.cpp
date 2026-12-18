@@ -5,6 +5,8 @@
 
 #include "txmempool.h"
 #include "wallet/wallet.h"
+#include "wallet/walletdb.h"
+#include "base58.h"
 
 #include <set>
 #include <stdint.h>
@@ -43,6 +45,46 @@ BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
 
 static const CWallet wallet;
 static vector<COutput> vCoins;
+
+BOOST_AUTO_TEST_CASE(replace_dest_data_requires_matching_current_value)
+{
+    CWallet test_wallet;
+    CKey key;
+    key.MakeNewKey(true);
+    const CTxDestination dest = key.GetPubKey().GetID();
+    std::string value;
+    BOOST_CHECK(!test_wallet.ReplaceDestData(dest, "pqc", "old", "new"));
+    BOOST_REQUIRE(test_wallet.AddDestData(dest, "pqc", "old"));
+    BOOST_CHECK(!test_wallet.ReplaceDestData(dest, "pqc", "stale", "new"));
+    BOOST_REQUIRE(test_wallet.GetDestData(dest, "pqc", &value));
+    BOOST_CHECK_EQUAL(value, "old");
+    BOOST_REQUIRE(test_wallet.ReplaceDestData(dest, "pqc", "old", "new"));
+    BOOST_REQUIRE(test_wallet.GetDestData(dest, "pqc", &value));
+    BOOST_CHECK_EQUAL(value, "new");
+}
+
+BOOST_AUTO_TEST_CASE(replace_dest_data_persists_to_wallet_database)
+{
+    class TestWalletDB : public CWalletDB {
+    public:
+        explicit TestWalletDB(const std::string& filename) : CWalletDB(filename) {}
+        using CWalletDB::Read;
+    };
+    CKey key;
+    key.MakeNewKey(true);
+    const CTxDestination dest = key.GetPubKey().GetID();
+    BOOST_REQUIRE(pwalletMain->AddDestData(dest, "pqc", "old"));
+    std::string stored;
+    TestWalletDB db(pwalletMain->strWalletFile);
+    const auto dbKey = std::make_pair(std::string("destdata"),
+                                      std::make_pair(CBitcoinAddress(dest).ToString(), std::string("pqc")));
+    BOOST_CHECK(!pwalletMain->ReplaceDestData(dest, "pqc", "stale", "new"));
+    BOOST_REQUIRE(db.Read(dbKey, stored));
+    BOOST_CHECK_EQUAL(stored, "old");
+    BOOST_REQUIRE(pwalletMain->ReplaceDestData(dest, "pqc", "old", "new"));
+    BOOST_REQUIRE(db.Read(dbKey, stored));
+    BOOST_CHECK_EQUAL(stored, "new");
+}
 
 static void add_coin(const CAmount& nValue, int nAge = 6*24, bool fIsFromMe = false, int nInput=0)
 {

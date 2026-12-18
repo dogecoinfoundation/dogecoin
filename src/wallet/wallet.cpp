@@ -4258,6 +4258,21 @@ bool CWallet::AddDestData(const CTxDestination &dest, const std::string &key, co
     return CWalletDB(strWalletFile).WriteDestData(CBitcoinAddress(dest).ToString(), key, value);
 }
 
+bool CWallet::ReplaceDestData(const CTxDestination &dest, const std::string &key,
+                              const std::string &expected, const std::string &value)
+{
+    LOCK(cs_wallet);
+    auto address = mapAddressBook.find(dest);
+    if (address == mapAddressBook.end()) return false;
+    auto entry = address->second.destdata.find(key);
+    if (entry == address->second.destdata.end() || entry->second != expected) return false;
+    if (fFileBacked && !CWalletDB(strWalletFile).WriteDestData(CBitcoinAddress(dest).ToString(), key, value)) {
+        return false;
+    }
+    entry->second = value;
+    return true;
+}
+
 bool CWallet::EraseDestData(const CTxDestination &dest, const std::string &key)
 {
     if (!mapAddressBook[dest].destdata.erase(key))

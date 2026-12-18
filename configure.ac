@@ -255,15 +255,27 @@ AC_ARG_WITH([bip39],
 
 AC_ARG_WITH([liboqs],
   [AS_HELP_STRING([--with-liboqs],
-  [enable liboqs support with upstream liboqs (Falcon-512 and Dilithium2 only; default is no)])],
+  [enable liboqs support with upstream liboqs (Falcon-512 and ML-DSA-44; default is no)])],
   [use_liboqs=$withval],
   [use_liboqs=no])
 
 AC_ARG_WITH([raccoon-g],
   [AS_HELP_STRING([--with-raccoon-g],
-  [enable the in-tree Raccoon-G-44 port under src/raccoon_g/ (requires GMP and MPFR; default is no)])],
+  [enable the in-tree Raccoon-G-44 port under src/raccoon_g/ (also enables liboqs; requires GMP and MPFR; default is no)])],
   [use_raccoon_g=$withval],
   [use_raccoon_g=no])
+
+if test "x$use_raccoon_g" = "xyes"; then
+  dnl Raccoon-G uses __uint128_t for wide modular arithmetic. Check this
+  dnl before dependency discovery so unsupported compilers fail promptly.
+  AC_CHECK_TYPES([__uint128_t], [],
+    [AC_MSG_ERROR([Raccoon-G requires compiler support for __uint128_t])],
+    [[#include <stdint.h>]])
+
+  dnl Make sure liboqs is discovered below, before the feature conditionals
+  dnl and defines are emitted later in configure.
+  use_liboqs=yes
+fi
 
 AC_ARG_ENABLE(man,
     [AS_HELP_STRING([--disable-man],
@@ -424,7 +436,9 @@ case $host in
 
      # -static is interpreted by libtool, where it has a different meaning.
      # In libtool-speak, it's -all-static.
-     AX_CHECK_LINK_FLAG([[-static]],[LIBTOOL_APP_LDFLAGS="$LIBTOOL_APP_LDFLAGS -all-static"])
+     if test "x$use_raccoon_g" != "xyes"; then
+       AX_CHECK_LINK_FLAG([[-static]],[LIBTOOL_APP_LDFLAGS="$LIBTOOL_APP_LDFLAGS -all-static"])
+     fi
 
      AC_PATH_PROG([MAKENSIS], [makensis], none)
      if test x$MAKENSIS = xnone; then
@@ -1043,7 +1057,7 @@ dnl liboqs support (--with-liboqs)
 if test "x$use_liboqs" = "xyes"; then
   DOGECOIN_REQUIRE_EXPERIMENTAL
   if test "x$liboqs_found" != "xyes"; then
-    AC_MSG_ERROR([liboqs support requested but liboqs was not found])
+    AC_MSG_ERROR([liboqs support requested but liboqs was not found; install liboqs or build depends with PQC=1 and use its prefix])
   fi
   AC_DEFINE([ENABLE_LIBOQS],[1],[Define to 1 to enable liboqs support])
 else

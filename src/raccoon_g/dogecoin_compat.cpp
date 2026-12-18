@@ -21,7 +21,6 @@
 #include "random.h"
 #include "support/cleanse.h"
 
-#include <climits>
 #include <cstddef>
 #include <new>
 #include <stddef.h>
@@ -115,11 +114,11 @@ extern "C" void hmac_sha512(const uint8_t* key, size_t keylen,
 extern "C" dogecoin_bool dogecoin_random_bytes(uint8_t* buf, uint32_t len, uint8_t /*update_seed*/)
 {
     if (buf == nullptr) return 0;
-    // GetStrongRandBytes takes a signed int length; defensively reject any
-    // request that would not fit so the cast below cannot wrap to a
-    // negative value. The Raccoon-G port only ever asks for small fixed
-    // buffers (32-byte seeds, etc.) so this is purely a safety net.
-    if (len > static_cast<uint32_t>(INT_MAX)) return 0;
-    GetStrongRandBytes(buf, static_cast<int>(len));
+    while (len > 0) {
+        const uint32_t chunk = len > 32 ? 32 : len;
+        GetStrongRandBytes(buf, static_cast<int>(chunk));
+        buf += chunk;
+        len -= chunk;
+    }
     return 1;
 }

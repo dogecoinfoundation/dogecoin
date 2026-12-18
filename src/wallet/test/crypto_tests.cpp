@@ -123,4 +123,30 @@ BOOST_AUTO_TEST_CASE(decrypt) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(authenticated_encrypt)
+{
+    const std::vector<unsigned char> salt = ParseHex("0000deadbeef0000");
+    const std::vector<unsigned char> plaintext_bytes = ParseHex("00112233445566778899aabbccddeeff");
+    const CKeyingMaterial plaintext(plaintext_bytes.begin(), plaintext_bytes.end());
+    const std::string context = "Dogecoin PQC key v2|dilithium2|001122";
+
+    CCrypter crypt;
+    BOOST_REQUIRE(crypt.SetKeyFromPassphrase("passphrase", salt, 25000, 0));
+
+    std::vector<unsigned char> ciphertext;
+    BOOST_REQUIRE(crypt.EncryptAuthenticated(plaintext, context, ciphertext));
+    BOOST_CHECK(ciphertext.size() > plaintext.size());
+
+    CKeyingMaterial decrypted;
+    BOOST_CHECK(crypt.DecryptAuthenticated(ciphertext, context, decrypted));
+    BOOST_CHECK(decrypted == plaintext);
+
+    std::vector<unsigned char> tampered = ciphertext;
+    tampered[0] ^= 1;
+    BOOST_CHECK(!crypt.DecryptAuthenticated(tampered, context, decrypted));
+    BOOST_CHECK(decrypted.empty());
+    BOOST_CHECK(!crypt.DecryptAuthenticated(ciphertext, context + "|other", decrypted));
+    BOOST_CHECK(decrypted.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

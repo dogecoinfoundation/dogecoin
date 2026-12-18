@@ -71,6 +71,7 @@ void shake256_finalize(shake256_ctx* ctx);
 
 /** @brief Squeeze output from SHAKE256 context. */
 void shake256_squeeze(shake256_ctx* ctx, uint8_t* out, size_t len);
+void shake256_clear(shake256_ctx* ctx);
 
 /** @brief One-shot helper: hash `in` to `out_len` bytes. */
 void shake256(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len);
@@ -100,6 +101,7 @@ void shake128_finalize(shake128_ctx* ctx);
 
 /** @brief Squeeze output from SHAKE128 context. */
 void shake128_squeeze(shake128_ctx* ctx, uint8_t* out, size_t len);
+void shake128_clear(shake128_ctx* ctx);
 
 /** @brief One-shot helper: hash `in` to `out_len` bytes. */
 void shake128(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len);

@@ -5,9 +5,11 @@
 #include "crypter.h"
 
 #include "crypto/aes.h"
+#include "crypto/hmac_sha256.h"
 #include "crypto/sha512.h"
 #include "script/script.h"
 #include "script/standard.h"
+#include "support/cleanse.h"
 #include "util.h"
 
 #include <string>
@@ -112,6 +114,90 @@ bool CCrypter::Decrypt(const std::vector<unsigned char>& vchCiphertext, CKeyingM
         return false;
     vchPlaintext.resize(nLen);
     return true;
+}
+
+bool CCrypter::ComputeAuthenticatedTag(const std::string& context,
+                                      const std::vector<unsigned char>& ciphertext,
+                                      unsigned char tag[32]) const
+{
+    if (!fKeySet) return false;
+
+    static const unsigned char key_domain[] = "Dogecoin authenticated PQC secret encryption v1";
+    unsigned char mac_key[CHMAC_SHA256::OUTPUT_SIZE];
+    CHMAC_SHA256 key_derivation(vchKey.data(), vchKey.size());
+    key_derivation.Write(key_domain, sizeof(key_domain) - 1).Finalize(mac_key);
+    memory_cleanse(&key_derivation, sizeof(key_derivation));
+
+    unsigned char context_length[8];
+    uint64_t length = context.size();
+    for (int i = 7; i >= 0; --i) {
+        context_length[i] = static_cast<unsigned char>(length & 0xff);
+        length >>= 8;
+    }
+
+    CHMAC_SHA256 authenticator(mac_key, sizeof(mac_key));
+    authenticator.Write(context_length, sizeof(context_length));
+    authenticator.Write(reinterpret_cast<const unsigned char*>(context.data()), context.size());
+    if (!ciphertext.empty()) {
+        authenticator.Write(ciphertext.data(), ciphertext.size());
+    }
+    authenticator.Finalize(tag);
+    memory_cleanse(&authenticator, sizeof(authenticator));
+    memory_cleanse(mac_key, sizeof(mac_key));
+    memory_cleanse(context_length, sizeof(context_length));
+    return true;
+}
+
+bool CCrypter::EncryptAuthenticated(const CKeyingMaterial& plaintext,
+                                    const std::string& context,
+                                    std::vector<unsigned char>& ciphertext) const
+{
+    if (plaintext.empty()) return false;
+    std::vector<unsigned char> encrypted;
+    if (!Encrypt(plaintext, encrypted)) return false;
+
+    unsigned char tag[CHMAC_SHA256::OUTPUT_SIZE];
+    if (!ComputeAuthenticatedTag(context, encrypted, tag)) {
+        memory_cleanse(encrypted.data(), encrypted.size());
+        return false;
+    }
+    encrypted.insert(encrypted.end(), tag, tag + sizeof(tag));
+    memory_cleanse(tag, sizeof(tag));
+    memory_cleanse(ciphertext.data(), ciphertext.size());
+    ciphertext.swap(encrypted);
+    return true;
+}
+
+bool CCrypter::DecryptAuthenticated(const std::vector<unsigned char>& ciphertext,
+                                    const std::string& context,
+                                    CKeyingMaterial& plaintext) const
+{
+    memory_cleanse(plaintext.data(), plaintext.size());
+    plaintext.clear();
+    if (ciphertext.size() <= CHMAC_SHA256::OUTPUT_SIZE) return false;
+
+    const size_t encrypted_size = ciphertext.size() - CHMAC_SHA256::OUTPUT_SIZE;
+    std::vector<unsigned char> encrypted(ciphertext.begin(), ciphertext.begin() + encrypted_size);
+    unsigned char expected_tag[CHMAC_SHA256::OUTPUT_SIZE];
+    if (!ComputeAuthenticatedTag(context, encrypted, expected_tag)) return false;
+
+    unsigned char difference = 0;
+    for (size_t i = 0; i < sizeof(expected_tag); ++i) {
+        difference |= expected_tag[i] ^ ciphertext[encrypted_size + i];
+    }
+    memory_cleanse(expected_tag, sizeof(expected_tag));
+    if (difference != 0) {
+        memory_cleanse(encrypted.data(), encrypted.size());
+        return false;
+    }
+
+    const bool decrypted = Decrypt(encrypted, plaintext);
+    memory_cleanse(encrypted.data(), encrypted.size());
+    if (!decrypted) {
+        memory_cleanse(plaintext.data(), plaintext.size());
+        plaintext.clear();
+    }
+    return decrypted;
 }
 
 

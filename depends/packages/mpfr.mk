@@ -11,7 +11,7 @@ $(package)_sha256_hash=277807353a6726978996945af13e52829e3abd7a9a5b7fb2793894e18
 $(package)_dependencies=gmp
 
 define $(package)_set_vars
-$(package)_config_opts=--disable-shared --enable-static --with-pic
+$(package)_config_opts=--enable-shared --disable-static --with-pic
 $(package)_config_opts+=--with-gmp=$(host_prefix)
 endef
 
@@ -24,5 +24,7 @@ define $(package)_build_cmds
 endef
 
 define $(package)_stage_cmds
-  $(MAKE) DESTDIR=$($(package)_staging_dir) install
+  $(MAKE) DESTDIR=$($(package)_staging_dir) install && \
+  mkdir -p $($(package)_staging_prefix_dir)/share/licenses/mpfr && \
+  cp COPYING* $($(package)_source) $($(package)_staging_prefix_dir)/share/licenses/mpfr/
 endef

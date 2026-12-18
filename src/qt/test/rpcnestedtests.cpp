@@ -3,6 +3,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/bitcoin-config.h"
+#endif
+
 #include "rpcnestedtests.h"
 
 #include "chainparams.h"
@@ -16,8 +20,23 @@
 #include "univalue.h"
 #include "util.h"
 
+#if ENABLE_LIBOQS && ENABLE_WALLET
+#include "bitcoinunits.h"
+#include "key.h"
+#include "pqc/pqc_commitment.h"
+#include "random.h"
+#include "script/interpreter.h"
+#include "script/standard.h"
+#include "transactiondesc.h"
+#include "transactionrecord.h"
+#include "utilstrencodings.h"
+#include "wallet/wallet.h"
+#endif
+
 #include <QDir>
 #include <QtGlobal>
+
+#include <algorithm>
 
 static UniValue rpcNestedTest_rpc(const JSONRPCRequest& request)
 {
@@ -31,6 +50,175 @@ static const CRPCCommand vRPCCommands[] =
 {
     { "test", "rpcNestedTest", &rpcNestedTest_rpc, true, {} },
 };
+
+#if ENABLE_LIBOQS && ENABLE_WALLET
+static void pqcTransactionDetailsTest()
+{
+    RandomInit();
+    CKey sender;
+    sender.MakeNewKey(true);
+    const CPubKey senderPubkey = sender.GetPubKey();
+    const std::vector<unsigned char> senderBytes(senderPubkey.begin(), senderPubkey.end());
+    const CScript prevScript = GetScriptForDestination(senderPubkey.GetID());
+    const CAmount prevValue = 6000000000LL;
+    const COutPoint prevout(uint256S("01"), 0);
+    CMutableTransaction base;
+    base.vin.emplace_back(prevout);
+    base.vout.emplace_back(5000000000LL, prevScript);
+    const uint256 sighash = SignatureHash(prevScript, CTransaction(base), 0, SIGHASH_ALL,
+                                          prevValue, SIGVERSION_BASE);
+    std::vector<unsigned char> pubkey, secret, signature;
+    QVERIFY(PQCGenerateKeypair(PQCCommitmentType::DILITHIUM2, pubkey, secret));
+    QVERIFY(PQCSignCommitmentV1(secret, sighash.begin(), 32, signature));
+    const uint8_t parts = PQCCarrierPartsNeeded(pubkey.size() + signature.size());
+    QVERIFY(parts > 1);
+    uint256 commitment;
+    QVERIFY(PQCComputeCommitment(pubkey, signature, commitment));
+    CScript commitmentScript;
+    QVERIFY(PQCBuildCommitmentScript(PQCCommitmentType::DILITHIUM2, commitment, commitmentScript));
+    CMutableTransaction txc(base);
+    txc.vout[0].nValue -= parts * PQC_CARRIER_OUTPUT_VALUE;
+    txc.vout.emplace_back(0, commitmentScript);
+    std::vector<CScript> redeemScripts;
+    for (uint8_t i = 0; i < parts; ++i) {
+        CScript redeem;
+        QVERIFY(PQCBuildCarrierPartRedeemScriptV2(PQCCommitmentType::DILITHIUM2, pubkey,
+                                                  signature, i, 0, senderBytes, redeem));
+        redeemScripts.push_back(redeem);
+        txc.vout.emplace_back(PQC_CARRIER_OUTPUT_VALUE, GetScriptForDestination(CScriptID(redeem)));
+    }
+    std::vector<unsigned char> secpSignature;
+    QVERIFY(sender.Sign(SignatureHash(prevScript, CTransaction(txc), 0, SIGHASH_ALL,
+                                      prevValue, SIGVERSION_BASE), secpSignature));
+    secpSignature.push_back(SIGHASH_ALL);
+    txc.vin[0].scriptSig = CScript() << secpSignature << senderBytes;
+    CMutableTransaction txr;
+    for (uint8_t i = 0; i < parts; ++i)
+        txr.vin.emplace_back(COutPoint(CTransaction(txc).GetHash(), i + 2));
+    txr.vout.emplace_back(parts * PQC_CARRIER_OUTPUT_VALUE - 100000, prevScript);
+    for (uint8_t i = 0; i < parts; ++i) {
+        std::vector<unsigned char> carrierSignature;
+        QVERIFY(sender.Sign(SignatureHash(redeemScripts[i], CTransaction(txr), i, SIGHASH_ALL,
+                                          PQC_CARRIER_OUTPUT_VALUE, SIGVERSION_BASE), carrierSignature));
+        carrierSignature.push_back(SIGHASH_ALL);
+        QVERIFY(PQCBuildCarrierPartScriptSigV2(PQCCommitmentType::DILITHIUM2, pubkey, signature,
+                    i, 0, senderBytes, carrierSignature, txr.vin[i].scriptSig));
+    }
+    {
+        LOCK(cs_main);
+        CCoinsModifier coins = pcoinsTip->ModifyCoins(prevout.hash);
+        coins->vout.resize(prevout.n + 1);
+        coins->vout[prevout.n] = CTxOut(prevValue, prevScript);
+    }
+
+    CWallet wallet;
+    const auto details = [&](const CMutableTransaction& commitment,
+                             const CMutableTransaction& reveal, bool showReveal) {
+        wallet.mapWallet.clear();
+        CTransactionRef txcRef = MakeTransactionRef(commitment);
+        CTransactionRef txrRef = MakeTransactionRef(reveal);
+        wallet.mapWallet.emplace(txcRef->GetHash(), CWalletTx(&wallet, txcRef));
+        wallet.mapWallet.emplace(txrRef->GetHash(), CWalletTx(&wallet, txrRef));
+        CWalletTx& selected = wallet.mapWallet.at(showReveal ? txrRef->GetHash() : txcRef->GetHash());
+        TransactionRecord record(selected.GetHash(), 0);
+        return TransactionDesc::toHTML(&wallet, selected, &record, BitcoinUnits::BTC);
+    };
+
+    const QString txcDetails = details(txc, txr, false);
+    const QString txrDetails = details(txc, txr, true);
+    QVERIFY(txcDetails.contains("PASSED"));
+    QVERIFY(txrDetails.contains("PASSED"));
+    QVERIFY(txrDetails.contains("does not establish spend authorization"));
+    QVERIFY(txcDetails.contains(QString::fromStdString(HexStr(commitmentScript.begin(), commitmentScript.end()))));
+    QVERIFY(txcDetails.contains(QString::fromStdString(HexStr(commitment.begin(), commitment.end()))));
+    QVERIFY(txcDetails.contains("PQC public key size"));
+    QVERIFY(txcDetails.contains("PQC signature size"));
+    QVERIFY(txcDetails.contains("Carrier P2SH scriptPubKey"));
+    QVERIFY(txcDetails.contains("Carrier redeemScript"));
+    QVERIFY(txcDetails.contains("Total carrier output value"));
+    QVERIFY(txcDetails.contains("TX_R transaction fee"));
+    QVERIFY(txrDetails.contains("TX_R transaction fee"));
+
+    CMutableTransaction incomplete = txr;
+    incomplete.vin.pop_back();
+    QVERIFY(details(txc, incomplete, true).contains("invalid v2 carrier structure"));
+
+    CMutableTransaction extraInput = txr;
+    extraInput.vin.emplace_back(COutPoint(uint256S("02"), 0));
+    const QString extraInputDetails = details(txc, extraInput, true);
+    QVERIFY(extraInputDetails.contains("PASSED"));
+    QVERIFY(!extraInputDetails.contains("TX_R transaction fee"));
+
+    CMutableTransaction wrongSighashTxc = txc;
+    const unsigned int signatureLength = wrongSighashTxc.vin[0].scriptSig[0];
+    wrongSighashTxc.vin[0].scriptSig[signatureLength] = SIGHASH_NONE;
+    CMutableTransaction wrongSighashTxr = txr;
+    for (CTxIn& input : wrongSighashTxr.vin)
+        input.prevout.hash = CTransaction(wrongSighashTxc).GetHash();
+    QVERIFY(details(wrongSighashTxc, wrongSighashTxr, true).contains("not a matching SIGHASH_ALL P2PKH input"));
+
+    CMutableTransaction changedTxc = txc;
+    ++changedTxc.vout[0].nValue;
+    CMutableTransaction changedTxr = txr;
+    for (CTxIn& input : changedTxr.vin)
+        input.prevout.hash = CTransaction(changedTxc).GetHash();
+    QVERIFY(details(changedTxc, changedTxr, true).contains("PQC signature does not verify"));
+
+    {
+        LOCK(cs_main);
+        CCoinsModifier coins = pcoinsTip->ModifyCoins(prevout.hash);
+        coins->vout[prevout.n].scriptPubKey = CScript() << OP_TRUE;
+    }
+    QVERIFY(details(txc, txr, true).contains("not a matching SIGHASH_ALL P2PKH input"));
+    {
+        LOCK(cs_main);
+        CCoinsModifier coins = pcoinsTip->ModifyCoins(prevout.hash);
+        coins->vout[prevout.n].SetNull();
+    }
+    QVERIFY(details(txc, txr, true).contains("TX_C input 0 prevout is unavailable"));
+}
+
+static void pqcCommitmentRecordDigestTest()
+{
+    CWallet wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    CKey key;
+    const std::vector<unsigned char> secret = ParseHex("0000000000000000000000000000000000000000000000000000000000000001");
+    key.Set(secret.begin(), secret.end(), true);
+    const CPubKey pubkey = key.GetPubKey();
+    QVERIFY(wallet.AddKeyPubKey(key, pubkey));
+
+    CMutableTransaction funding;
+    funding.vin.emplace_back(COutPoint(uint256S("02"), 0));
+    funding.vout.emplace_back(1000000000, GetScriptForDestination(pubkey.GetID()));
+    CTransactionRef fundingRef = MakeTransactionRef(funding);
+    wallet.mapWallet.emplace(fundingRef->GetHash(), CWalletTx(&wallet, fundingRef));
+
+    const std::string expected = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const std::vector<unsigned char> digestBytes = ParseHex(expected);
+    uint256 commitment;
+    std::copy(digestBytes.begin(), digestBytes.end(), commitment.begin());
+    CScript commitmentScript;
+    QVERIFY(PQCBuildCommitmentScript(PQCCommitmentType::DILITHIUM2, commitment, commitmentScript));
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint(fundingRef->GetHash(), 0));
+    spend.vout.emplace_back(900000000, CScript() << OP_TRUE);
+    spend.vout.emplace_back(0, commitmentScript);
+    CTransactionRef spendRef = MakeTransactionRef(spend);
+    CWalletTx wtx(&wallet, spendRef);
+
+    const QList<TransactionRecord> records = TransactionRecord::decomposeTransaction(&wallet, wtx);
+    int commitments = 0;
+    for (const TransactionRecord& record : records) {
+        if (record.pqcRole != TransactionRecord::PqcTxCCommitment) continue;
+        ++commitments;
+        QCOMPARE(record.idx, 1);
+        QCOMPARE(QString::fromStdString(record.address), QString::fromStdString(expected));
+        QCOMPARE(QString::fromStdString(record.pqcCommitmentHash), QString::fromStdString(expected));
+    }
+    QCOMPARE(commitments, 1);
+}
+#endif
 
 void RPCNestedTests::rpcNestedTests()
 {
@@ -146,6 +334,11 @@ void RPCNestedTests::rpcNestedTests()
     QVERIFY_EXCEPTION_THROWN(RPCConsole::RPCExecuteCommandLine(result, "rpcNestedTest abc,,abc"), std::runtime_error); //don't tollerate empty arguments when using ,
     QVERIFY_EXCEPTION_THROWN(RPCConsole::RPCExecuteCommandLine(result, "rpcNestedTest(abc,,abc)"), std::runtime_error); //don't tollerate empty arguments when using ,
     QVERIFY_EXCEPTION_THROWN(RPCConsole::RPCExecuteCommandLine(result, "rpcNestedTest(abc,,)"), std::runtime_error); //don't tollerate empty arguments when using ,
+#endif
+
+#if ENABLE_LIBOQS && ENABLE_WALLET
+    pqcTransactionDetailsTest();
+    pqcCommitmentRecordDigestTest();
 #endif
 
     delete pcoinsTip;

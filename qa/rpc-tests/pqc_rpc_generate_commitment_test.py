@@ -10,8 +10,7 @@ These tests verify the commitment and scriptPubKey values that the
 generatepqccommitment RPC produces, using pure Python — no running node
 is required.  They document the exact byte-encoding contract:
 
-  commitment  = SHA256(pubkey || signature) stored as uint256, returned by
-                GetHex() which reverses the bytes (Bitcoin display convention).
+  commitment  = SHA256(pubkey || signature) in natural digest order.
   scriptPubKey = OP_RETURN (0x6a) PUSH36 (0x24) <4-byte tag> <32-byte SHA256
                  in natural / wire order>.
 
@@ -48,11 +47,10 @@ def expected_commitment_hex(pubkey_hex: str, sig_hex: str) -> str:
     """
     Return the 'commitment' field that generatepqccommitment RPC produces.
 
-    The RPC calls uint256::GetHex() which reverses the raw SHA256 bytes
-    (Bitcoin little-endian uint256 display convention).
+    The RPC returns the raw SHA256 bytes in natural digest order.
     """
     raw = _sha256(bytes.fromhex(pubkey_hex), bytes.fromhex(sig_hex))
-    return raw[::-1].hex()
+    return raw.hex()
 
 
 def expected_script_hex(algo: str, pubkey_hex: str, sig_hex: str) -> str:
@@ -72,22 +70,22 @@ def expected_script_hex(algo: str, pubkey_hex: str, sig_hex: str) -> str:
 
 class TestGeneratePQCCommitmentContract(unittest.TestCase):
 
-    # Commitment hex (GetHex-reversed SHA256)
+    # Commitment hex (natural SHA256)
 
     def test_commitment_hex_falcon512_known_vector(self) -> None:
-        """SHA256(aa55 || bb66) reversed = a2d956fb..."""
+        """SHA256(aa55 || bb66) in natural order."""
         result = expected_commitment_hex("aa55", "bb66")
         self.assertEqual(
             result,
-            "a2d956fbdc65992378d63c67975c57dc1ed3f055fab65715c9db6660e11e81b8",
+            "b8811ee16066dbc91557b6fa55f0d31edc575c97673cd678239965dcfb56d9a2",
         )
 
     def test_commitment_hex_second_vector(self) -> None:
-        """SHA256(aabb || ccdd) reversed."""
+        """SHA256(aabb || ccdd) in natural order."""
         result = expected_commitment_hex("aabb", "ccdd")
         self.assertEqual(
             result,
-            "97d28856de6e5057b728f6b19ed1870c1794cd54fde7b63856d522c891d6708d",
+            "8d70d691c822d55638b6e7fd54cd94170c87d19eb1f628b757506ede5688d297",
         )
 
     def test_commitment_is_32_bytes_hex(self) -> None:
@@ -104,14 +102,13 @@ class TestGeneratePQCCommitmentContract(unittest.TestCase):
         c2 = expected_commitment_hex("aa55", "bb67")
         self.assertNotEqual(c1, c2)
 
-    def test_commitment_is_reversed_sha256(self) -> None:
-        """GetHex() reverses raw SHA256 — verify both directions match."""
+    def test_commitment_is_natural_sha256(self) -> None:
+        """The RPC returns raw SHA256 in natural order."""
         pubkey = bytes.fromhex("aa55")
         sig = bytes.fromhex("bb66")
         raw_sha256 = hashlib.sha256(pubkey + sig).digest()
         rpc_commitment = expected_commitment_hex("aa55", "bb66")
-        # Reversing back should give natural SHA256
-        self.assertEqual(bytes.fromhex(rpc_commitment)[::-1].hex(), raw_sha256.hex())
+        self.assertEqual(rpc_commitment, raw_sha256.hex())
 
     # scriptPubKey format
 
@@ -193,19 +190,16 @@ class TestGeneratePQCCommitmentContract(unittest.TestCase):
     def test_script_matches_pqc_verify_commitment_output(self) -> None:
         """
         pqc_verify_commitment.py computes script using natural SHA256 bytes.
-        The 'commitment_hex' it prints is the NATURAL order (not reversed),
-        while generatepqccommitment RPC 'commitment' field is REVERSED.
-        Verify that both describe the same underlying 32-byte hash.
+        Both it and the RPC return the commitment in natural digest order.
         """
         pubkey_hex, sig_hex = "aa55", "bb66"
         # 'commitment_hex' as printed by pqc_verify_commitment.py (natural order)
         natural_sha = hashlib.sha256(
             bytes.fromhex(pubkey_hex) + bytes.fromhex(sig_hex)
         ).digest().hex()
-        # RPC commitment (reversed)
+        # RPC commitment
         rpc_commitment = expected_commitment_hex(pubkey_hex, sig_hex)
-        # They must be byte-reverses of each other
-        self.assertEqual(bytes.fromhex(natural_sha)[::-1].hex(), rpc_commitment)
+        self.assertEqual(natural_sha, rpc_commitment)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,9 @@
 #include "gaussian.h"
 #include "shake256.h"
 
+#include <dogecoin/mem.h>
 #include <gmp.h>
+#define MPFR_USE_INTMAX_T
 #include <mpfr.h>
 
 // mpmath precision in upstream thrc_gauss.py is 256 bits.
@@ -74,6 +76,15 @@
 #define RACCOONG_GAUSS_PREC_BITS_PER_SAMPLE 64
 #define RACCOONG_GAUSS_BYTES_PER_ATTEMPT \
     ((RACCOONG_GAUSS_PREC_BITS_PER_SAMPLE + 7) / 8 * 2)
+
+static void mpfr_wipe_and_clear(mpfr_t value)
+{
+    const mpfr_prec_t precision = mpfr_get_prec(value);
+    const size_t limb_count =
+        ((size_t)precision + GMP_NUMB_BITS - 1) / GMP_NUMB_BITS;
+    dogecoin_mem_zero(value[0]._mpfr_d, limb_count * sizeof(mp_limb_t));
+    mpfr_clear(value);
+}
 
 /**
  * @brief Initialize the Gaussian sampler.
@@ -86,7 +97,8 @@
  */
 dogecoin_bool gaussian_sampler_init(void)
 {
-    mpfr_set_default_prec(RACCOONG_GAUSS_PREC);
+    // Every MPFR value below is initialized with mpfr_inits2, so changing
+    // MPFR's process-global default precision is unnecessary.
     return true;
 }
 
@@ -135,15 +147,14 @@ static dogecoin_bool xof_read_u64_le(const uint8_t* buf, size_t buf_len,
 static void unif_real_set_from_u64(mpfr_t dst, uint64_t u)
 {
     // Two's-complement signed: if u >= 2^63, value -= 2^64.
-    int64_t s;
+    intmax_t s;
     if (u >= ((uint64_t)1 << 63)) {
-        // u - 2^64 fits in int64_t since u >= 2^63.
-        s = (int64_t)(u - ((uint64_t)1 << 63)) - (int64_t)((uint64_t)1 << 63);
+        s = -1 - (intmax_t)(UINT64_MAX - u);
     } else {
-        s = (int64_t)u;
+        s = (intmax_t)u;
     }
     // upstream: mp_scl = 2^-(prec-1) = 2^-63; result = mp_scl * s.
-    mpfr_set_si(dst, (long)s, MPFR_RNDN);
+    mpfr_set_sj(dst, s, MPFR_RNDN);
     mpfr_div_2ui(dst, dst, 63, MPFR_RNDN);
 }
 
@@ -153,18 +164,18 @@ static void unif_real_set_from_u64(mpfr_t dst, uint64_t u)
  * @param[in]  x       MPFR value to round.
  * @param[out] scratch Scratch MPFR variable.
  *
- * @return The value floor(x + 0.5) as a long.
+ * @return The value floor(x + 0.5) as an intmax_t.
  */
-static long mp_round_half_up_to_long(mpfr_srcptr x, mpfr_t scratch)
+static intmax_t mp_round_half_up(mpfr_srcptr x, mpfr_t scratch)
 {
-    // scratch = x + 0.5 ; floor ; cast to long.
+    // scratch = x + 0.5 ; floor.
     mpfr_set_d(scratch, 0.5, MPFR_RNDN);
     mpfr_add(scratch, x, scratch, MPFR_RNDN);
     mpfr_floor(scratch, scratch);
-    /* The samples never approach long range overflow at sigma=2^20
+    /* The samples never approach int64 range overflow at sigma=2^20
      * (|v| < ~18*sigma). MPFR_RNDD is fine since the value is already
      * an integer at this point. */
-    return mpfr_get_si(scratch, MPFR_RNDD);
+    return mpfr_get_sj(scratch, MPFR_RNDD);
 }
 
 /**
@@ -227,15 +238,18 @@ dogecoin_bool gaussian_sample_rounded_from_xof(int64_t* out,
     size_t pos = 0;
     size_t i = 0;
     while (i < n) {
-        uint64_t u0, u1;
+        uint64_t u0 = 0, u1 = 0;
         if (!xof_read_u64_le(xof_bytes, xof_len, &pos, &u0)) {
             goto fail;
         }
         if (!xof_read_u64_le(xof_bytes, xof_len, &pos, &u1)) {
+            dogecoin_mem_zero(&u0, sizeof(u0));
             goto fail;
         }
         unif_real_set_from_u64(x0, u0);
         unif_real_set_from_u64(x1, u1);
+        dogecoin_mem_zero(&u0, sizeof(u0));
+        dogecoin_mem_zero(&u1, sizeof(u1));
 
         // s_acc = x0^2 + x1^2
         mpfr_sqr(t, x0, MPFR_RNDN);
@@ -255,22 +269,37 @@ dogecoin_bool gaussian_sample_rounded_from_xof(int64_t* out,
         /* v[i]   = round_half_up(s_factor * x0)
          * v[i+1] = round_half_up(s_factor * x1) */
         mpfr_mul(t, s_factor, x0, MPFR_RNDN);
-        out[i]     = (int64_t)mp_round_half_up_to_long(t, scratch);
+        out[i]     = (int64_t)mp_round_half_up(t, scratch);
         mpfr_mul(t, s_factor, x1, MPFR_RNDN);
-        out[i + 1] = (int64_t)mp_round_half_up_to_long(t, scratch);
+        out[i + 1] = (int64_t)mp_round_half_up(t, scratch);
 
         i += 2;
     }
 
     if (xof_consumed_bytes) *xof_consumed_bytes = pos;
 
-    mpfr_clears(cs2, sig2_mpfr, sixth, x0, x1, s_acc, s_factor, t, scratch,
-                (mpfr_ptr)0);
+    mpfr_wipe_and_clear(cs2);
+    mpfr_wipe_and_clear(sig2_mpfr);
+    mpfr_wipe_and_clear(sixth);
+    mpfr_wipe_and_clear(x0);
+    mpfr_wipe_and_clear(x1);
+    mpfr_wipe_and_clear(s_acc);
+    mpfr_wipe_and_clear(s_factor);
+    mpfr_wipe_and_clear(t);
+    mpfr_wipe_and_clear(scratch);
     return true;
 
 fail:
-    mpfr_clears(cs2, sig2_mpfr, sixth, x0, x1, s_acc, s_factor, t, scratch,
-                (mpfr_ptr)0);
+    dogecoin_mem_zero(out, n * sizeof(*out));
+    mpfr_wipe_and_clear(cs2);
+    mpfr_wipe_and_clear(sig2_mpfr);
+    mpfr_wipe_and_clear(sixth);
+    mpfr_wipe_and_clear(x0);
+    mpfr_wipe_and_clear(x1);
+    mpfr_wipe_and_clear(s_acc);
+    mpfr_wipe_and_clear(s_factor);
+    mpfr_wipe_and_clear(t);
+    mpfr_wipe_and_clear(scratch);
     return false;
 }
 
@@ -320,7 +349,9 @@ dogecoin_bool gaussian_sample_seed(int64_t* out, size_t n,
     uint8_t xof[8192];
     shake256(xof, sizeof(xof), seed, seed_len);
 
-    return gaussian_sample_rounded_from_xof(
+    dogecoin_bool result = gaussian_sample_rounded_from_xof(
         out, n, lg_sigma2,
         xof, sizeof(xof), /*xof_consumed_bytes=*/NULL);
+    dogecoin_mem_zero(xof, sizeof(xof));
+    return result;
 }

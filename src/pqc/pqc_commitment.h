@@ -22,7 +22,7 @@ EXPERIMENTAL_FEATURE
 /** Supported post-quantum signature algorithms. */
 enum class PQCCommitmentType {
     FALCON512,   ///< Falcon-512 (NIST round 4 alternate)
-    DILITHIUM2,  ///< ML-DSA-44 / Dilithium2 (NIST standard)
+    DILITHIUM2,  ///< ML-DSA-44 (FIPS 204); enum kept for compatibility
 #ifdef ENABLE_LIBOQS_RACCOON
     RACCOONG44,  ///< Raccoon-G-44 (experimental)
 #endif
@@ -54,12 +54,12 @@ bool PQCExtractCommitment(const CScript& script,
 const char* PQCCommitmentTypeToString(PQCCommitmentType type);
 
 /** Parse a user-supplied algorithm name or tag into a PQCCommitmentType.
- *  Accepts case-insensitive full names (falcon512, dilithium2, raccoong44)
+ *  Accepts case-insensitive names (falcon512, mldsa44/dilithium2, raccoong44)
  *  and 4-byte tags (FLC1, DIL2, RCG4).  Returns false on unknown input.
  */
 bool ParsePQCCommitmentType(const std::string& type, PQCCommitmentType& type_out);
 
-/** Scan tx.vout for the first OP_RETURN commitment output.
+/** Scan tx.vout for a unique OP_RETURN commitment output.
  *  On success, sets type_out, commitment_out, and output_index_out.
  */
 bool PQCExtractCommitmentFromTx(const CTransaction& tx,
@@ -67,16 +67,24 @@ bool PQCExtractCommitmentFromTx(const CTransaction& tx,
                                 uint256& commitment_out,
                                 uint32_t& output_index_out);
 
+/** Check the libdogecoin v2 input-0 P2PKH and SIGHASH_ALL requirements.
+ *  The caller must also validate the transaction's ECDSA signature.
+ */
+bool PQCCheckInput0(const CTransaction& txc, const CScript& previous_script);
+
 // P2SH Data-Carrier (Carrier Mode)
 
-/** Maximum bytes per individual scriptSig push element (Bitcoin P2SH limit). */
-static const unsigned int PQC_CARRIER_MAX_CHUNK_BYTES = 520;
+/** Maximum bytes in each authenticated carrier chunk. */
+static const unsigned int PQC_CARRIER_MAX_CHUNK_BYTES = 445;
 
 /** Number of data-chunk pushes per carrier input (TAG8, HDR8, CHUNK0, CHUNK1, CHUNK2). */
 static const unsigned int PQC_CARRIER_CHUNKS_PER_PART = 3;
 
-/** Usable payload per carrier input: 3 x 520 bytes. */
+/** Usable payload per carrier input: 3 x 445 bytes. */
 static const unsigned int PQC_CARRIER_PAYLOAD_PER_PART = PQC_CARRIER_CHUNKS_PER_PART * PQC_CARRIER_MAX_CHUNK_BYTES;
+
+/** Maximum serialized v2 carrier scriptSig size. */
+static const unsigned int PQC_CARRIER_MAX_SCRIPTSIG_BYTES = 1650;
 
 /** 8-byte full-material carrier tags. */
 static const unsigned char PQC_CARRIER_TAG_FALCON[8]    = {'F','L','C','1','F','U','L','L'};
@@ -94,18 +102,18 @@ static const CAmount PQC_CARRIER_FEE_RATE = 1000;
 /** TX_R minimum fee: 0.001 DOGE. */
 static const CAmount PQC_CARRIER_MIN_FEE = 100000;
 
-/** Carrier redeemScript: OP_DROP x5 OP_TRUE (6 bytes). */
+/** Legacy carrier builders are retained for source compatibility and fail closed. */
 bool PQCBuildCarrierRedeemScript(CScript& script_out);
 
-/** P2SH scriptPubKey for the canonical carrier redeemScript. */
+/** Legacy carrier builders are retained for source compatibility and fail closed. */
 bool PQCBuildCarrierScriptPubKey(CScript& script_out);
 
-/** Carrier HDR8 header structure. */
+/** Version-2 carrier HDR8 header structure. */
 struct PQCCarrierHeader {
-    uint8_t version;       // always 0x01
+    uint8_t version;       // always 0x02
     uint8_t part_index;    // 0..part_total-1
     uint8_t part_total;    // number of carrier parts
-    uint8_t reserved;      // 0x00
+    uint8_t restore_index; // TX_BASE output index receiving carrier value
     uint16_t pk_len;       // public key length (big-endian)
     uint16_t full_len;     // total payload length (big-endian)
 };
@@ -113,33 +121,65 @@ struct PQCCarrierHeader {
 /** Compute number of carrier parts needed for a given payload size. */
 uint8_t PQCCarrierPartsNeeded(size_t payload_size);
 
-/** Build one carrier reveal part scriptSig.
- *  payload = pubkey_bytes || signature_bytes (concatenated).
- *  part_index selects which chunk of the payload this part carries.
- */
+/** Legacy version-1 builder. Always fails closed; use the v2 builder below. */
 bool PQCBuildCarrierPartScriptSig(PQCCommitmentType type,
                                    const std::vector<unsigned char>& pubkey,
                                    const std::vector<unsigned char>& signature,
                                    uint8_t part_index,
                                    CScript& script_sig_out);
 
-/** Parse carrier scriptSig tag and determine if it's a carrier reveal input.
- *  Returns true if the scriptSig contains a valid 8-byte carrier tag.
+/** Build the per-part v2 redeemScript. The script commits to TAG8, HDR8, and
+ *  all three chunks, and authenticates sender_pubkey with CHECKSIGVERIFY.
+ *  sender_pubkey must be a valid 33-byte compressed secp256k1 public key.
+ *  Wrap this with GetScriptForDestination(CScriptID(redeem_script_out)) to
+ *  create the corresponding unique TX_C P2SH output before signing TX_R.
  */
+bool PQCBuildCarrierPartRedeemScriptV2(PQCCommitmentType type,
+                                        const std::vector<unsigned char>& pubkey,
+                                        const std::vector<unsigned char>& signature,
+                                        uint8_t part_index,
+                                        uint8_t restore_index,
+                                        const std::vector<unsigned char>& sender_pubkey,
+                                        CScript& redeem_script_out);
+
+/** Build a v2 scriptSig after signing the carrier input with SIGHASH_ALL.
+ *  sender_signature is the DER signature followed by the SIGHASH_ALL byte.
+ *  The signature must be made against the complete TX_R and this part's
+ *  redeemScript as the P2SH scriptCode.
+ */
+bool PQCBuildCarrierPartScriptSigV2(PQCCommitmentType type,
+                                     const std::vector<unsigned char>& pubkey,
+                                     const std::vector<unsigned char>& signature,
+                                     uint8_t part_index,
+                                     uint8_t restore_index,
+                                     const std::vector<unsigned char>& sender_pubkey,
+                                     const std::vector<unsigned char>& sender_signature,
+                                     CScript& script_sig_out);
+
+/** Detect a strictly structured version-2 carrier scriptSig. */
 bool PQCDetectCarrierScriptSig(const CScript& scriptSig,
                                 PQCCommitmentType& type_out);
 
-/** Parse a carrier part scriptSig and extract the header and payload chunk.
- *  Returns the raw payload bytes for this part (up to PQC_CARRIER_PAYLOAD_PER_PART).
- */
+/** Parse a strictly structured version-2 carrier scriptSig and its part payload. */
 bool PQCParseCarrierPartScriptSig(const CScript& scriptSig,
                                    PQCCommitmentType& type_out,
                                    PQCCarrierHeader& header_out,
                                    std::vector<unsigned char>& payload_out);
 
-/** Validate a commitment by extracting PQC public key and signature from
- *  carrier scriptSig data in the transaction inputs, reconstructing the
- *  full payload, and comparing SHA256(pk || sig) against the commitment.
+/** Strictly parse a v2 carrier scriptSig and validate its redeemScript,
+ *  chunk hashes, push layout, and size. ECDSA execution is left to script
+ *  validation when TX_R is accepted.
+ */
+bool PQCParseCarrierPartScriptSigV2(const CScript& scriptSig,
+                                     PQCCommitmentType& type_out,
+                                     PQCCarrierHeader& header_out,
+                                     std::vector<unsigned char>& payload_out,
+                                     std::vector<unsigned char>& sender_pubkey_out,
+                                     std::vector<unsigned char>& sender_signature_out,
+                                     CScript& redeem_script_out);
+
+/** Legacy carrier validation API. Always fails closed; use the v2
+ *  TX_C/TX_R reconstruction API below.
  */
 bool PQCValidateCommitmentFromCarrier(const CTransaction& tx,
                                        const uint256& commitment,
@@ -148,21 +188,14 @@ bool PQCValidateCommitmentFromCarrier(const CTransaction& tx,
                                        uint16_t& pk_len_out,
                                        uint16_t& sig_len_out);
 
-/** Extract the raw PQC public key and signature bytes from carrier
- *  scriptSig data in the transaction inputs. Reconstructs the full
- *  payload from multi-part carrier inputs and splits by pk_len.
- *  Returns true if extraction succeeded (does NOT validate commitment).
- */
+/** Legacy extraction API. Always fails closed; use the v2 TX_C/TX_R API. */
 bool PQCExtractKeyMaterialFromCarrier(const CTransaction& tx,
                                        PQCCommitmentType& type_out,
                                        std::vector<unsigned char>& pubkey_out,
                                        std::vector<unsigned char>& signature_out);
 
-/** Full PQC signature verification from carrier data:
- *  1. Extract pk + sig from carrier scriptSig inputs
- *  2. Validate SHA256(pk || sig) == commitment
- *  3. Verify the PQC signature over the provided message using liboqs OQS_SIG_verify
- *  Returns true only if all three steps pass.
+/** Legacy carrier verification API. Always fails closed; use the v2
+ *  TX_C/TX_R API and the explicit signature verification function.
  */
 bool PQCVerifySignatureFromCarrier(const CTransaction& tx,
                                     const uint256& commitment,
@@ -174,21 +207,34 @@ bool PQCVerifySignatureFromCarrier(const CTransaction& tx,
 
 // TX_BASE Reconstruction
 
-/** Reconstruct TX_BASE from TX_C by stripping OP_RETURN and P2SH carrier
- *  outputs, restoring carrier cost to vout[0].
- *
- *  Per the BIP spec, TX_BASE is the deterministic base transaction template
- *  used for sighash computation.  Both signer and verifier must use the same
- *  canonical reconstruction so that sighash32 values agree.
- *
- *  @param txc              The commitment transaction (TX_C)
- *  @param txBase_out       Receives the reconstructed unsigned TX_BASE
- *  @param carrierCost_out  Receives the total carrier cost that was restored
- *  @return true on success (at least one non-carrier, non-OP_RETURN output)
+/** Legacy reconstruction without TX_R outpoints cannot safely identify v2
+ *  carrier outputs and always fails closed.
  */
 bool PQCReconstructTxBase(const CTransaction& txc,
                           CMutableTransaction& txBase_out,
                           CAmount& carrierCost_out);
+
+/** Reconstruct TX_BASE using authenticated carrier inputs in TX_R.
+ *  Carrier outputs are identified only by TX_R outpoints; all parts,
+ *  commitment and restore-index checks must succeed.
+ */
+bool PQCReconstructTxBaseV2(const CTransaction& txc,
+                            const CTransaction& txr,
+                            CMutableTransaction& txBase_out,
+                            CAmount& carrierCost_out);
+
+/** Validate TX_R's v2 spends against TX_C and return the parsed PQ material,
+ *  common carrier header, and deterministic TX_BASE. Does not execute ECDSA;
+ *  consensus script validation enforces each SIGHASH_ALL signature.
+ */
+bool PQCVerifyAndReconstructTxBaseV2(const CTransaction& txc,
+                                      const CTransaction& txr,
+                                      PQCCommitmentType& type_out,
+                                      PQCCarrierHeader& header_out,
+                                      std::vector<unsigned char>& pubkey_out,
+                                      std::vector<unsigned char>& signature_out,
+                                      CMutableTransaction& txBase_out,
+                                      CAmount& carrierCost_out);
 
 /** Return the maximum signature length (in bytes) for a given PQC algorithm.
  *  Uses liboqs OQS_SIG metadata.  Returns 0 on failure.
@@ -216,6 +262,17 @@ bool PQCSign(PQCCommitmentType type,
              const std::vector<unsigned char>& secret_key,
              const unsigned char* message, size_t message_len,
              std::vector<unsigned char>& signature_out);
+
+/** Sign/verify using pure ML-DSA-44 with context "dogecoin-pqc-commitment-v1".
+ *  This context is also used by the Phase 2 signature APIs.
+ */
+bool PQCSignCommitmentV1(const std::vector<unsigned char>& secret_key,
+                         const unsigned char* message, size_t message_len,
+                         std::vector<unsigned char>& signature_out);
+
+bool PQCVerifyCommitmentV1(const std::vector<unsigned char>& public_key,
+                           const unsigned char* message, size_t message_len,
+                           const std::vector<unsigned char>& signature);
 
 /** Get a human-readable name of the verifier function actually used for a
  *  given PQC algorithm. Returns "raccoong_verify()" for the in-tree

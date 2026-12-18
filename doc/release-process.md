@@ -115,6 +115,10 @@ By default, Gitian will fetch source files as needed. To cache them ahead of tim
     popd
 
 Only missing files will be fetched, so this is safe to re-run for each build.
+This seeds the default dependencies used by the Gitian descriptors, which do
+not enable liboqs. A custom build that enables liboqs must also seed the cache
+with `PQC=1` and build its dependencies with that option; see the
+[depends README](../depends/README.md) for the corresponding configure flags.
 
 NOTE: Offline builds must use the --url flag to ensure Gitian fetches only from local URLs. For example:
 

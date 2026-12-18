@@ -9,6 +9,7 @@
 
 #include "chainparams.h"
 #include "key.h"
+#include "random.h"
 #include "rpcnestedtests.h"
 #include "util.h"
 #include "uritests.h"
@@ -18,6 +19,7 @@
 #include <QTest>
 
 extern void noui_connect();
+extern bool pqcRecoveryTests();
 
 static int qt_argc = 1;
 static const char* qt_argv = "dogecoin-qt";
@@ -26,6 +28,7 @@ static const char* qt_argv = "dogecoin-qt";
 int main(int argc, char *argv[])
 {
     ECC_Start();
+    RandomInit();
     SetupEnvironment();
     SetupNetworking();
     SelectParams(CBaseChainParams::MAIN);
@@ -38,6 +41,8 @@ int main(int argc, char *argv[])
     QCoreApplication app(qt_argc, const_cast<char **>(&qt_argv));
     app.setApplicationName("Bitcoin-Qt-test");
 
+    if (!pqcRecoveryTests())
+        fInvalid = true;
     URITests test1;
     if (QTest::qExec(&test1) != 0)
         fInvalid = true;

@@ -36,12 +36,13 @@ jobs:
           - i686-linux
           - i686-win
           - x86_64-linux-dbg
+          - x86_64-linux-experimental
           - x86_64-linux-nowallet
+          - x86_64-linux-pqc
           - x86_64-macos
           - x86_64-macos-experimental
           - x86_64-win
           - x86_64-win-experimental
-          - x86_64-linux-experimental
         include:
           - name: i686-linux
             host: i686-pc-linux-gnu
@@ -93,18 +94,6 @@ jobs:
             dep-opts: "NO_QT=1"
             config-opts: "--enable-zmq --enable-glibc-back-compat LDFLAGS=-static-libstdc++"
             goal: install
-          - name: x86_64-linux-nowallet
-            host: x86_64-unknown-linux-gnu
-            container: ubuntu:20.04
-            packages: python3
-            run-bench: true
-            test-script: |
-              make check $MAKEJOBS VERBOSE=1
-            check-security: true
-            check-symbols: true
-            dep-opts: "NO_WALLET=1"
-            config-opts: "--with-gui=qt5 --enable-glibc-back-compat --disable-wallet LDFLAGS=-static-libstdc++"
-            goal: install
           - name: x86_64-linux-dbg
             host: x86_64-unknown-linux-gnu
             container: ubuntu:20.04
@@ -119,6 +108,46 @@ jobs:
             dep-opts: "DEBUG=1"
             config-opts: "--with-gui=qt5 --enable-zmq --enable-glibc-back-compat CPPFLAGS=-DDEBUG_LOCKORDER"
             goal: install
+          - name: x86_64-linux-experimental
+            host: x86_64-linux-gnu
+            container: ubuntu:20.04
+            packages: bc python3-zmq
+            run-bench: true
+            test-script: |
+              make check $MAKEJOBS VERBOSE=1
+              qa/pull-tester/install-deps.sh
+              qa/pull-tester/rpc-tests.py --coverage
+            dep-opts: "AVX2=1"
+            config-opts: "--enable-experimental --enable-scrypt-sse2 --with-intel-avx2 --with-bip39 --with-gui=qt5 --enable-zmq --enable-glibc-back-compat --enable-reduce-exports --enable-c++14"
+            goal: install
+          - name: x86_64-linux-nowallet
+            host: x86_64-unknown-linux-gnu
+            container: ubuntu:20.04
+            packages: python3
+            run-bench: true
+            test-script: |
+              make check $MAKEJOBS VERBOSE=1
+            check-security: true
+            check-symbols: true
+            dep-opts: "NO_WALLET=1"
+            config-opts: "--with-gui=qt5 --enable-glibc-back-compat --disable-wallet LDFLAGS=-static-libstdc++"
+            goal: install
+          - name: x86_64-linux-pqc
+            host: x86_64-unknown-linux-gnu
+            container: ubuntu:20.04
+            packages: python3
+            run-bench: false
+            test-script: |
+              make $MAKEJOBS -C src test/test_dogecoin
+              export LD_LIBRARY_PATH="$PWD/depends/x86_64-unknown-linux-gnu/lib"
+              readelf -d src/test/test_dogecoin | grep -E 'NEEDED.*libmpfr\.so'
+              readelf -d depends/x86_64-unknown-linux-gnu/lib/libmpfr.so | grep -E 'NEEDED.*libgmp\.so'
+              ldd src/test/test_dogecoin | grep -F "$PWD/depends/x86_64-unknown-linux-gnu/lib/libmpfr.so"
+              ldd src/test/test_dogecoin | grep -F "$PWD/depends/x86_64-unknown-linux-gnu/lib/libgmp.so"
+              src/test/test_dogecoin --run_test='pqc_*'
+            dep-opts: "NO_QT=1 PQC=1 RACCOON_G=y"
+            config-opts: "--with-gui=no --enable-experimental --enable-c++14 --with-liboqs --with-raccoon-g"
+            goal: all
           - name: i686-win
             host: i686-w64-mingw32
             container: ubuntu:20.04
@@ -172,11 +201,23 @@ jobs:
               update-binfmts --display
             run-bench: false
             test-script: |
+              export PATH="$PWD/depends/x86_64-w64-mingw32/bin:$PATH"
+              export WINEPATH="$(winepath -w "$PWD/depends/x86_64-w64-mingw32/bin")${WINEPATH:+;$WINEPATH}"
+              for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll libssp-0.dll; do
+                dll_path="$(x86_64-w64-mingw32-g++ -print-file-name="$dll")"
+                test -f "$dll_path" || { echo "Missing MinGW runtime: $dll" >&2; exit 1; }
+                export WINEPATH="$WINEPATH;$(winepath -w "$(dirname "$dll_path")")"
+              done
+              x86_64-w64-mingw32-objdump -f depends/x86_64-w64-mingw32/lib/liboqs.a | grep -q 'file format pe-x86-64'
+              for dll in libgmp-10.dll libmpfr-6.dll; do
+                x86_64-w64-mingw32-objdump -f "depends/x86_64-w64-mingw32/bin/$dll" | grep -q 'file format pei-x86-64'
+              done
               make check $MAKEJOBS VERBOSE=1
+              src/test/test_dogecoin.exe --run_test='pqc_*'
             check-security: true
             check-symbols: false
-            dep-opts: "AVX2=1 MINGW=1"
-            config-opts: "--enable-experimental --enable-scrypt-sse2 --with-intel-avx2 --with-gui=qt5 --enable-c++14 --with-bip39"
+            dep-opts: "AVX2=1 MINGW=1 PQC=1 RACCOON_G=y"
+            config-opts: "--enable-experimental --enable-scrypt-sse2 --with-intel-avx2 --with-gui=qt5 --with-raccoon-g --enable-c++14 --with-bip39"
             goal: install
           - name: x86_64-macos
             host: x86_64-apple-darwin11
@@ -202,20 +243,8 @@ jobs:
             goal: deploy
             sdk: 10.11
             sdk-shasum: "bec9d089ebf2e2dd59b1a811a38ec78ebd5da18cbbcd6ab39d1e59f64ac5033f"
-          - name: x86_64-linux-experimental
-            host: x86_64-linux-gnu
-            container: ubuntu:20.04
-            packages: bc python3-zmq
-            run-bench: true
-            test-script: |
-              make check $MAKEJOBS VERBOSE=1
-              qa/pull-tester/install-deps.sh
-              qa/pull-tester/rpc-tests.py --coverage
-            dep-opts: "AVX2=1"
-            config-opts: "--enable-experimental --enable-scrypt-sse2 --with-intel-avx2 --with-bip39 --with-gui=qt5 --enable-zmq --enable-glibc-back-compat --enable-reduce-exports --enable-c++14"
-            goal: install
-
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.name == 'x86_64-linux-pqc' && 120 || 360 }}
     container:
       image: ${{ matrix.container }}
       options: ${{ matrix.container-options == '' && '-e 1DOGE=1DOGE' || matrix.container-options }}
@@ -307,6 +336,52 @@ jobs:
         if: ${{ matrix.test-script }}
         run: ${{ matrix.test-script }}
 
+      - name: Check source distribution fixtures
+        if: ${{ matrix.name == 'x86_64-linux-pqc' }}
+        run: |
+          make dist
+          archive=$(find . -maxdepth 1 -name 'dogecoin-*.tar.gz' -print)
+          test "$(echo "$archive" | wc -l)" -eq 1
+          root=$(basename "$archive" .tar.gz)
+          tar -tzf "$archive" > dist-contents.txt
+          for fixture in src/test/data/raccoong_*_vectors.h src/test/pqc_raccoong44_mainnet_data.h; do
+            grep -Fx "$root/$fixture" dist-contents.txt
+          done
+
+      - name: Package experimental Linux binaries
+        if: ${{ matrix.name == 'x86_64-linux-pqc' }}
+        run: |
+          mkdir -p pqc-package/bin pqc-package/libexec pqc-package/lib pqc-package/share/licenses
+          cp src/dogecoind src/dogecoin-tx pqc-package/libexec/
+          cp -a depends/${{ matrix.host }}/lib/libgmp.so* depends/${{ matrix.host }}/lib/libmpfr.so* pqc-package/lib/
+          cp -a depends/${{ matrix.host }}/share/licenses/gmp depends/${{ matrix.host }}/share/licenses/mpfr pqc-package/share/licenses/
+          cp COPYING pqc-package/
+          printf '%s\n' \
+            'This experimental build uses dynamically linked GMP 6.3.0 and MPFR 4.2.1.' \
+            'Their license texts and corresponding source archives are in share/licenses/gmp and share/licenses/mpfr.' \
+            'The shared libraries in lib may be replaced with compatible versions.' \
+            > pqc-package/THIRD-PARTY-NOTICES
+          for program in dogecoind dogecoin-tx; do
+            printf '%s\n' '#!/bin/sh' \
+              'dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)' \
+              'LD_LIBRARY_PATH="$dir/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' \
+              'export LD_LIBRARY_PATH' \
+              'exec "$dir/../libexec/$(basename -- "$0")" "$@"' > "pqc-package/bin/$program"
+            chmod +x "pqc-package/bin/$program"
+          done
+          for lib in libgmp libmpfr; do
+            LD_LIBRARY_PATH="$PWD/pqc-package/lib" ldd pqc-package/libexec/dogecoind | grep -F "$PWD/pqc-package/lib/${lib}.so"
+          done
+          env -u LD_LIBRARY_PATH pqc-package/bin/dogecoind --version
+          tar -czf dogecoin-pqc-linux-experimental.tar.gz pqc-package
+
+      - name: Upload experimental Linux binaries
+        if: ${{ matrix.name == 'x86_64-linux-pqc' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: dogecoin-${{ github.sha }}-x86_64-linux-pqc-experimental
+          path: dogecoin-pqc-linux-experimental.tar.gz
+
       - name: Check security
         if: ${{ matrix.check-security }}
         run: make -C src check-security
@@ -320,6 +395,7 @@ jobs:
           rm -rf qa/cache || true
 
       - name: Upload artifacts
+        if: ${{ matrix.name != 'x86_64-linux-pqc' }}
         uses: actions/upload-artifact@v6
         with:
           name: dogecoin-${{ github.sha }}-${{ matrix.name }}

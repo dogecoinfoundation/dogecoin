@@ -123,31 +123,53 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry)
         UniValue pqc(UniValue::VOBJ);
         pqc.pushKV("detected", true);
         pqc.pushKV("type", PQCCommitmentTypeToString(pqcType));
-        pqc.pushKV("commitment", pqcCommitment.GetHex());
+        pqc.pushKV("commitment", HexStr(pqcCommitment.begin(), pqcCommitment.end()));
         pqc.pushKV("output_index", (int64_t)pqcOutputIndex);
 
-        // Carrier mode validation: extract PQC pubkey+sig from P2SH carrier scriptSig
-        PQCCommitmentType carrierType;
-        uint32_t carrierInputIndex = 0;
-        uint16_t carrierPkLen = 0;
-        uint16_t carrierSigLen = 0;
-        const bool carrierValidated = PQCValidateCommitmentFromCarrier(tx, pqcCommitment, carrierType, carrierInputIndex, carrierPkLen, carrierSigLen);
-        pqc.pushKV("carrier_validated", carrierValidated);
-        if (carrierValidated) {
-            pqc.pushKV("carrier_input_index", (int64_t)carrierInputIndex);
-            pqc.pushKV("carrier_pk_len", (int64_t)carrierPkLen);
-            pqc.pushKV("carrier_sig_len", (int64_t)carrierSigLen);
+        entry.pushKV("pqc_commitment", pqc);
+    }
 
-            // Extract and report the raw PQC public key and signature hex
+    // A reveal spends version 2 carrier outputs of the transaction that holds the commitment.
+    PQCCommitmentType revealType;
+    const CTxIn* carrierInput = nullptr;
+    bool oneTxc = true;
+    for (const CTxIn& txin : tx.vin) {
+        PQCCommitmentType inputType;
+        if (!PQCDetectCarrierScriptSig(txin.scriptSig, inputType)) continue;
+        if (!carrierInput) {
+            carrierInput = &txin;
+            revealType = inputType;
+        } else if (txin.prevout.hash != carrierInput->prevout.hash) {
+            oneTxc = false;
+        }
+    }
+    if (carrierInput) {
+        UniValue reveal(UniValue::VOBJ);
+        reveal.pushKV("type", PQCCommitmentTypeToString(revealType));
+        reveal.pushKV("txc", carrierInput->prevout.hash.GetHex());
+        // No slow lookup: this runs for every transaction of a verbose block.
+        CTransactionRef txc;
+        uint256 txcBlock;
+        const bool found = GetTransaction(carrierInput->prevout.hash, txc, Params().GetConsensus(0), txcBlock, false) && txc;
+        reveal.pushKV("txc_found", found);
+        if (found) {
+            PQCCarrierHeader header;
             std::vector<unsigned char> carrierPubkey, carrierSig;
-            if (PQCExtractKeyMaterialFromCarrier(tx, carrierType, carrierPubkey, carrierSig)) {
-                pqc.pushKV("carrier_pk_hex", HexStr(carrierPubkey.begin(), carrierPubkey.end()));
-                pqc.pushKV("carrier_sig_hex", HexStr(carrierSig.begin(), carrierSig.end()));
-                pqc.pushKV("carrier_algorithm", PQCGetOQSAlgorithmName(carrierType) ? PQCGetOQSAlgorithmName(carrierType) : "unknown");
+            CMutableTransaction txBase;
+            CAmount carrierCost = 0;
+            // The PQC signature itself is not verified here.
+            const bool matches = oneTxc &&
+                PQCVerifyAndReconstructTxBaseV2(*txc, tx, revealType, header, carrierPubkey, carrierSig, txBase, carrierCost);
+            reveal.pushKV("commitment_matches", matches);
+            if (matches) {
+                reveal.pushKV("carrier_pk_hex", HexStr(carrierPubkey.begin(), carrierPubkey.end()));
+                reveal.pushKV("carrier_sig_hex", HexStr(carrierSig.begin(), carrierSig.end()));
+                reveal.pushKV("carrier_algorithm", PQCGetOQSAlgorithmName(revealType) ? PQCGetOQSAlgorithmName(revealType) : "unknown");
+                reveal.pushKV("restore_index", (int64_t)header.restore_index);
+                reveal.pushKV("txbase", CTransaction(txBase).GetHash().GetHex());
             }
         }
-
-        entry.pushKV("pqc_commitment", pqc);
+        entry.pushKV("pqc_reveal", reveal);
     }
 #endif
 

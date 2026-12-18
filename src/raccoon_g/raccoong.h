@@ -47,9 +47,16 @@ LIBDOGECOIN_BEGIN_DECL
  *
  * Public sizes that the libdogecoin API already exposes (DOGECOIN_PQC_RACCOON_*
  * in include/dogecoin/pqc_raccoon.h) are unchanged.
+ *
+ * The exported operations check this probe. It reports compile-time
+ * availability only and is not a security approval.
  */
 
-/** @brief Backend availability probe. Returns true once the in-tree implementation is complete. */
+/**
+ * @brief Backend availability probe.
+ *
+ * Returns true in builds that explicitly enable the experimental backend.
+ */
 dogecoin_bool raccoong_is_ready(void);
 
 /** @brief Seed-deterministic keypair generation. seed must be 32 bytes. */
@@ -67,19 +74,29 @@ dogecoin_bool raccoong_verify(const uint8_t* pk, size_t pk_len,
                               const uint8_t* msg, size_t msg_len,
                               const uint8_t* sig, size_t sig_len);
 
-/** @brief BIP-32 style hierarchical derivation (HMAC-SHA512 keyed by chaincode). */
+/**
+ * @brief Experimental HD private derivation.
+ *
+ * Returns the child chaincode. Non-hardened derivation has BIP32's known
+ * parent-key exposure if a child private key is compromised. This operation is
+ * available only in explicitly enabled experimental builds.
+ */
 dogecoin_bool raccoong_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
                                       const uint8_t* parent_pk, size_t parent_pk_len,
                                       const uint8_t chaincode[32],
                                       uint32_t index, dogecoin_bool hardened,
                                       uint8_t* child_sk_out, size_t child_sk_len,
-                                      uint8_t* child_pk_out, size_t child_pk_len);
+                                      uint8_t* child_pk_out, size_t child_pk_len,
+                                      uint8_t* child_chaincode_out,
+                                      size_t child_chaincode_len);
 
-/** @brief Derive public child key (unhardened only). */
+/** @brief Experimental BIP32-style non-hardened public derivation. */
 dogecoin_bool raccoong_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                      const uint8_t chaincode[32],
                                      uint32_t index,
-                                     uint8_t* child_pk_out, size_t child_pk_len);
+                                     uint8_t* child_pk_out, size_t child_pk_len,
+                                     uint8_t* child_chaincode_out,
+                                     size_t child_chaincode_len);
 
 /** @brief Reported wire sizes. Return 0 until the parameter set is finalized. */
 size_t raccoong_pk_len(void);

@@ -11,6 +11,7 @@
 #include "consensus/consensus.h"
 #include "validation.h"
 #include "timedata.h"
+#include "utilstrencodings.h"
 #include "wallet/wallet.h"
 
 #if ENABLE_LIBOQS
@@ -147,10 +148,10 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const CWallet *
                     {
                         // PQC commitment OP_RETURN — show as a distinct entry
                         sub.type = TransactionRecord::SendToOther;
-                        sub.address = opRetCommitment.GetHex();
+                        sub.address = HexStr(opRetCommitment.begin(), opRetCommitment.end());
                         sub.debit = 0;
                         sub.pqcRole = PqcTxCCommitment;
-                        sub.pqcCommitmentHash = opRetCommitment.GetHex();
+                        sub.pqcCommitmentHash = sub.address;
                         sub.pqcCommitmentAlgorithm = PQCCommitmentTypeToString(opRetType);
                         parts.append(sub);
                         continue;

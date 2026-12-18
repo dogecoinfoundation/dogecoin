@@ -559,7 +559,7 @@ UniValue generatepqccommitment(const JSONRPCRequest& request)
             "generatepqccommitment \"algorithm\" \"public_key_hex\" \"signature_hex\"\n"
             "\nGenerate a PQC OP_RETURN commitment artifact from a PQC public key and signature.\n"
             "\nArguments:\n"
-            "1. \"algorithm\"         (string, required) PQC algorithm: falcon512|flc1, dilithium2|dil2"
+            "1. \"algorithm\"         (string, required) PQC algorithm: falcon512|flc1, mldsa44|dilithium2|dil2"
 #ifdef ENABLE_LIBOQS_RACCOON
             ", or raccoong44|rcg4"
 #endif
@@ -569,7 +569,7 @@ UniValue generatepqccommitment(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"algorithm\": \"str\",       (string) Canonical algorithm label with tag\n"
-            "  \"commitment\": \"hex\",      (string) SHA256(public_key || signature), little-endian uint256 hex\n"
+            "  \"commitment\": \"hex\",      (string) SHA256(public_key || signature), natural digest order\n"
             "  \"scriptPubKey\": \"hex\"     (string) Canonical OP_RETURN PQC commitment script\n"
             "}\n"
             "\nExamples:\n"
@@ -583,7 +583,7 @@ UniValue generatepqccommitment(const JSONRPCRequest& request)
 
     PQCCommitmentType type;
     if (!ParsePQCCommitmentType(algo, type)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm. Use falcon512|flc1, dilithium2|dil2"
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm. Use falcon512|flc1, mldsa44|dilithium2|dil2"
 #ifdef ENABLE_LIBOQS_RACCOON
             ", or raccoong44|rcg4"
 #endif
@@ -608,8 +608,72 @@ UniValue generatepqccommitment(const JSONRPCRequest& request)
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("algorithm", PQCCommitmentTypeToString(type));
-    result.pushKV("commitment", commitment.GetHex());
+    result.pushKV("commitment", HexStr(commitment.begin(), commitment.end()));
     result.pushKV("scriptPubKey", HexStr(script.begin(), script.end()));
+    return result;
+}
+
+/** Wipe a secret key buffer on every exit path. */
+struct PQCSecretCleanser {
+    std::vector<unsigned char>& secret;
+    explicit PQCSecretCleanser(std::vector<unsigned char>& secretIn) : secret(secretIn) {}
+    ~PQCSecretCleanser() { if (!secret.empty()) memory_cleanse(secret.data(), secret.size()); }
+};
+
+/** CommitTransaction returns true when the mempool refuses the transaction: report that as a failure. */
+static void CommitPQCTransaction(CWalletTx& wtx, CReserveKey& reservekey)
+{
+    CValidationState state;
+    if (!pwalletMain->CommitTransaction(wtx, reservekey, g_connman.get(), state))
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Transaction commit failed: %s", state.GetRejectReason()));
+    if (pwalletMain->GetBroadcastTransactions() && !wtx.InMempool()) {
+        pwalletMain->AbandonTransaction(wtx.GetHash());
+        throw JSONRPCError(RPC_TRANSACTION_REJECTED, strprintf("Transaction rejected: %s", state.GetRejectReason()));
+    }
+}
+
+static const char* const PQC_ALGORITHM_HELP =
+    "falcon512|flc1, mldsa44|dilithium2|dil2"
+#ifdef ENABLE_LIBOQS_RACCOON
+    ", raccoong44|rcg4"
+#endif
+    ;
+
+UniValue generatepqckeypair(const JSONRPCRequest& request)
+{
+    if (!EnsureWalletIsAvailable(request.fHelp))
+        return NullUniValue;
+
+    if (request.fHelp || request.params.size() != 1)
+        throw runtime_error(
+            "generatepqckeypair \"algorithm\"\n"
+            "\nGenerate a PQC keypair. The keys are returned and not stored in the wallet.\n"
+            "\nArguments:\n"
+            "1. \"algorithm\"   (string, required) " + std::string(PQC_ALGORITHM_HELP) + "\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"algorithm\": \"name\",    (string)\n"
+            "  \"public_key\": \"hex\",    (string)\n"
+            "  \"secret_key\": \"hex\"     (string)\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("generatepqckeypair", "\"mldsa44\"")
+            + HelpExampleRpc("generatepqckeypair", "\"mldsa44\"")
+        );
+
+    PQCCommitmentType type;
+    if (!ParsePQCCommitmentType(request.params[0].get_str(), type))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm.");
+
+    std::vector<unsigned char> pubkey, seckey;
+    if (!PQCGenerateKeypair(type, pubkey, seckey))
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "PQC key generation failed.");
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("algorithm", PQCCommitmentTypeToString(type));
+    result.pushKV("public_key", HexStr(pubkey));
+    PQCSecretCleanser cleanser(seckey);
+    result.pushKV("secret_key", HexStr(seckey));
     return result;
 }
 
@@ -618,159 +682,141 @@ UniValue sendpqcreveal(const JSONRPCRequest& request)
     if (!EnsureWalletIsAvailable(request.fHelp))
         return NullUniValue;
 
-    if (request.fHelp || request.params.size() != 4)
+    if (request.fHelp || request.params.size() != 3)
         throw runtime_error(
-            "sendpqcreveal \"txc_txid\" \"algorithm\" \"public_key_hex\" \"signature_hex\"\n"
-            "\nBuild and broadcast TX_R (PQC carrier reveal transaction) spending the P2SH carrier\n"
-            "output(s) from a previously broadcast TX_C commitment transaction.\n"
+            "sendpqcreveal \"txc_txid\" \"public_key_hex\" \"signature_hex\"\n"
+            "\nBuild and broadcast TX_R, which spends the version 2 carrier outputs of a wallet TX_C\n"
+            "and so publishes the PQC public key and signature. The wallet must hold the key that\n"
+            "signed input 0 of TX_C. TX_C must not be conflicted or more than 144 blocks deep:\n"
+            "verifiers ignore a reveal outside that window.\n"
             "\nArguments:\n"
-            "1. \"txc_txid\"          (string, required) The txid of the TX_C commitment transaction.\n"
-            "2. \"algorithm\"         (string, required) PQC algorithm: falcon512|flc1, dilithium2|dil2"
-#ifdef ENABLE_LIBOQS_RACCOON
-            ", or raccoong44|rcg4"
-#endif
-            ".\n"
-            "3. \"public_key_hex\"    (string, required) PQC public key bytes, hex encoded.\n"
-            "4. \"signature_hex\"     (string, required) PQC signature bytes, hex encoded.\n"
+            "1. \"txc_txid\"          (string, required) Transaction id of TX_C.\n"
+            "2. \"public_key_hex\"    (string, required) PQC public key, as returned by sendpqccommitment.\n"
+            "3. \"signature_hex\"     (string, required) PQC signature, as returned by sendpqccommitment.\n"
             "\nResult:\n"
             "\"txid\"                 (string) The TX_R transaction id.\n"
             "\nExamples:\n"
-            + HelpExampleCli("sendpqcreveal", "\"<txc_txid>\" \"falcon512\" \"<pubkey_hex>\" \"<sig_hex>\"")
-            + HelpExampleRpc("sendpqcreveal", "\"<txc_txid>\", \"falcon512\", \"<pubkey_hex>\", \"<sig_hex>\"")
+            + HelpExampleCli("sendpqcreveal", "\"<txc_txid>\" \"<pubkey_hex>\" \"<sig_hex>\"")
+            + HelpExampleRpc("sendpqcreveal", "\"<txc_txid>\", \"<pubkey_hex>\", \"<sig_hex>\"")
         );
 
-    const std::string txc_txid_str = request.params[0].get_str();
-    const std::string algo = request.params[1].get_str();
-    const std::string pubkey_hex = request.params[2].get_str();
-    const std::string sig_hex = request.params[3].get_str();
+    if (!IsHex(request.params[1].get_str()) || !IsHex(request.params[2].get_str()))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex must be valid hex strings.");
 
-    uint256 txcHash;
-    txcHash.SetHex(txc_txid_str);
+    const uint256 txcHash = ParseHashV(request.params[0], "txc_txid");
+    const std::vector<unsigned char> pubkey = ParseHex(request.params[1].get_str());
+    const std::vector<unsigned char> signature = ParseHex(request.params[2].get_str());
+
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    EnsureWalletIsUnlocked();
+
+    auto it = pwalletMain->mapWallet.find(txcHash);
+    if (it == pwalletMain->mapWallet.end())
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "TX_C txid not found in wallet");
+    const CTransaction& txc = *it->second.tx;
+    const int depth = it->second.GetDepthInMainChain();
+    if (depth < 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C is conflicted");
+    if (depth > 144)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C is more than 144 blocks deep: the reveal window has passed");
 
     PQCCommitmentType type;
-    if (!ParsePQCCommitmentType(algo, type)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm. Use falcon512|flc1, dilithium2|dil2"
-#ifdef ENABLE_LIBOQS_RACCOON
-            ", or raccoong44|rcg4"
-#endif
-            ".");
+    uint256 commitment, computed;
+    uint32_t commitmentIndex = 0;
+    if (!PQCExtractCommitmentFromTx(txc, type, commitment, commitmentIndex))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C has no PQC commitment output");
+    if (!PQCComputeCommitment(pubkey, signature, computed) || computed != commitment)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex do not match the commitment in TX_C");
+
+    const uint8_t parts = PQCCarrierPartsNeeded(pubkey.size() + signature.size());
+    if (parts == 0 || txc.vout.size() != (size_t)commitmentIndex + 1 + parts)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C carrier outputs do not match the payload size");
+
+    // The sender key is the key that signed input 0 of TX_C.
+    std::vector<unsigned char> senderSig, senderKey;
+    opcodetype opcode;
+    CScript::const_iterator pc = txc.vin[0].scriptSig.begin();
+    if (!txc.vin[0].scriptSig.GetOp(pc, opcode, senderSig) || !txc.vin[0].scriptSig.GetOp(pc, opcode, senderKey) ||
+        senderKey.size() != 33)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C input 0 is not a compressed-key P2PKH spend");
+    CKey key;
+    if (!pwalletMain->GetKey(CPubKey(senderKey).GetID(), key))
+        throw JSONRPCError(RPC_WALLET_ERROR, "The wallet does not hold the key that signed TX_C input 0");
+
+    // The restore index is not stored in TX_C: find the one the carrier scripts commit to.
+    std::vector<CScript> redeems;
+    uint8_t restoreIndex = 0;
+    bool found = false;
+    for (uint32_t candidate = 0; candidate < commitmentIndex && candidate <= 0xff && !found; ++candidate) {
+        redeems.assign(parts, CScript());
+        found = true;
+        for (uint8_t p = 0; p < parts && found; ++p) {
+            found = PQCBuildCarrierPartRedeemScriptV2(type, pubkey, signature, p, (uint8_t)candidate, senderKey, redeems[p]) &&
+                    txc.vout[commitmentIndex + 1 + p].scriptPubKey == GetScriptForDestination(CScriptID(redeems[p]));
+        }
+        restoreIndex = (uint8_t)candidate;
     }
-    if (!IsHex(pubkey_hex) || !IsHex(sig_hex)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex must be valid hex strings.");
-    }
+    if (!found)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C carrier outputs are not version 2 carriers for this key and payload");
 
-    const std::vector<unsigned char> pubkey = ParseHex(pubkey_hex);
-    const std::vector<unsigned char> signature = ParseHex(sig_hex);
-
-    if (pubkey.empty() || signature.empty()) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex must be non-empty.");
-    }
-
-    // Look up TX_C in the wallet
-    CTransactionRef txcRef;
-    {
-        LOCK(pwalletMain->cs_wallet);
-        auto it = pwalletMain->mapWallet.find(txcHash);
-        if (it == pwalletMain->mapWallet.end())
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "TX_C txid not found in wallet");
-        txcRef = it->second.tx;
-    }
-    const CTransaction& txc = *txcRef;
-
-    // Step 1: Find all P2SH carrier outputs in TX_C
-    CScript carrierScriptPubKey;
-    if (!PQCBuildCarrierScriptPubKey(carrierScriptPubKey))
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to build carrier scriptPubKey");
-
-    std::vector<std::pair<int, CAmount>> carrierOutputs;
-    for (unsigned int i = 0; i < txc.vout.size(); ++i) {
-        if (txc.vout[i].scriptPubKey == carrierScriptPubKey)
-            carrierOutputs.push_back(std::make_pair((int)i, txc.vout[i].nValue));
-    }
-    if (carrierOutputs.empty())
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "No P2SH carrier output found in TX_C");
-
-    // Step 2: Determine parts needed
-    size_t payloadSize = pubkey.size() + signature.size();
-    uint8_t partsNeeded = PQCCarrierPartsNeeded(payloadSize);
-    if (partsNeeded == 0)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQC payload size");
-    if ((size_t)partsNeeded > carrierOutputs.size())
-        throw JSONRPCError(RPC_INVALID_PARAMETER,
-            strprintf("TX_C has %d carrier output(s) but %d needed for payload",
-                      (int)carrierOutputs.size(), (int)partsNeeded));
-
-    // Step 3: Build TX_R
     CMutableTransaction txr;
     txr.nVersion = 1;
-    txr.nLockTime = 0;
-
-    CAmount totalCarrierValue = 0;
-    for (uint8_t p = 0; p < partsNeeded; ++p) {
-        txr.vin.push_back(CTxIn(COutPoint(txc.GetHash(), carrierOutputs[p].first), CScript(), CTxIn::SEQUENCE_FINAL));
-        totalCarrierValue += carrierOutputs[p].second;
+    CAmount total = 0;
+    for (uint8_t p = 0; p < parts; ++p) {
+        if (pwalletMain->IsSpent(txcHash, commitmentIndex + 1 + p))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "TX_C carrier outputs are already spent");
+        txr.vin.push_back(CTxIn(COutPoint(txcHash, commitmentIndex + 1 + p)));
+        total += txc.vout[commitmentIndex + 1 + p].nValue;
     }
+    CReserveKey reservekey(pwalletMain);
+    CPubKey returnKey;
+    if (!reservekey.GetReservedKey(returnKey))
+        throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first");
+    txr.vout.push_back(CTxOut(0, GetScriptForDestination(returnKey.GetID())));
 
-    // Step 4: Build carrier scriptSig for each part
-    for (uint8_t p = 0; p < partsNeeded; ++p) {
-        CScript carrierScriptSig;
-        if (!PQCBuildCarrierPartScriptSig(type, pubkey, signature, p, carrierScriptSig))
-            throw JSONRPCError(RPC_INTERNAL_ERROR, strprintf("Failed to build carrier scriptSig for part %d", (int)p));
-        txr.vin[p].scriptSig = carrierScriptSig;
-    }
-
-    // Step 5: Estimate fee and set output
-    CPubKey changePubKey;
-    {
-        LOCK(pwalletMain->cs_wallet);
-        if (!pwalletMain->GetKeyFromPool(changePubKey))
-            throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, "Failed to get change address from wallet keypool");
-    }
-    CScript changeScript = GetScriptForDestination(changePubKey.GetID());
-    txr.vout.push_back(CTxOut(0, changeScript));
-
-    CTransaction txrTemp(txr);
-    unsigned int txrSize = ::GetSerializeSize(txrTemp, SER_NETWORK, PROTOCOL_VERSION);
-    CAmount fee = (CAmount)txrSize * PQC_CARRIER_FEE_RATE;
-    if (fee < PQC_CARRIER_MIN_FEE) fee = PQC_CARRIER_MIN_FEE;
-
-    CAmount outputValue = totalCarrierValue - fee;
-    if (outputValue <= 0)
-        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Carrier output value too small to cover TX_R fee");
-    txr.vout[0].nValue = outputValue;
-
-    // Step 6: Submit to mempool
-    CTransactionRef txrRef = MakeTransactionRef(std::move(txr));
-    uint256 txrHash = txrRef->GetHash();
-    {
-        CValidationState state;
-        bool fMissingInputs = false;
-        LOCK(cs_main);
-        if (!AcceptToMemoryPool(mempool, state, txrRef, false, &fMissingInputs, nullptr, false, 0)) {
-            if (fMissingInputs)
-                throw JSONRPCError(RPC_TRANSACTION_ERROR, "Missing inputs (TX_C not yet confirmed or already spent)");
-            throw JSONRPCError(RPC_TRANSACTION_REJECTED,
-                strprintf("%i: %s", state.GetRejectCode(), state.GetRejectReason()));
+    // Each scriptSig is a fixed size apart from the signature, so size it with the longest one.
+    const std::vector<unsigned char> dummySig(73, (unsigned char)SIGHASH_ALL);
+    CAmount fee = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint8_t p = 0; p < parts; ++p) {
+            std::vector<unsigned char> sig(dummySig);
+            if (pass == 1) {
+                const uint256 hash = SignatureHash(redeems[p], txr, p, SIGHASH_ALL,
+                                                   txc.vout[commitmentIndex + 1 + p].nValue, SIGVERSION_BASE);
+                if (!key.Sign(hash, sig))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign TX_R");
+                sig.push_back((unsigned char)SIGHASH_ALL);
+            }
+            if (!PQCBuildCarrierPartScriptSigV2(type, pubkey, signature, p, restoreIndex, senderKey, sig, txr.vin[p].scriptSig))
+                throw JSONRPCError(RPC_INTERNAL_ERROR, strprintf("Failed to build carrier scriptSig for part %d", (int)p));
+        }
+        if (pass == 0) {
+            const unsigned int txrBytes = ::GetSerializeSize(txr, SER_NETWORK, PROTOCOL_VERSION);
+            fee = std::max(std::max((CAmount)txrBytes * PQC_CARRIER_FEE_RATE, PQC_CARRIER_MIN_FEE),
+                           CWallet::GetMinimumFee(txr, txrBytes, nTxConfirmTarget, mempool));
+            if (total <= fee)
+                throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Carrier output value too small to cover TX_R fee");
+            txr.vout[0].nValue = total - fee;
+            for (CTxIn& in : txr.vin) in.scriptSig.clear();
         }
     }
 
-    // Add to wallet
-    {
-        LOCK(pwalletMain->cs_wallet);
-        CWalletTx wtxr(pwalletMain, txrRef);
-        pwalletMain->AddToWallet(wtxr, false);
-    }
+    PQCCommitmentType checkType;
+    PQCCarrierHeader header;
+    std::vector<unsigned char> checkKey, checkSig;
+    CMutableTransaction base;
+    CAmount carrierCost = 0;
+    if (!PQCVerifyAndReconstructTxBaseV2(txc, txr, checkType, header, checkKey, checkSig, base, carrierCost))
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "TX_R does not reconstruct TX_BASE");
 
-    // Relay to peers
-    if (g_connman) {
-        CInv inv(MSG_TX, txrHash);
-        g_connman->ForEachNode([&inv](CNode* pnode) {
-            pnode->PushInventory(inv);
-        });
-    }
+    CWalletTx wtx;
+    wtx.fTimeReceivedIsTxTime = true;
+    wtx.BindWallet(pwalletMain);
+    wtx.fFromMe = true;
+    wtx.SetTx(MakeTransactionRef(std::move(txr)));
+    CommitPQCTransaction(wtx, reservekey);
 
-    LogPrintf("PQC RPC: TX_R broadcast: %s (from TX_C %s)\n", txrHash.GetHex(), txcHash.GetHex());
-    return txrHash.GetHex();
+    return wtx.GetHash().GetHex();
 }
 
 UniValue sendpqccommitment(const JSONRPCRequest& request)
@@ -780,105 +826,178 @@ UniValue sendpqccommitment(const JSONRPCRequest& request)
 
     if (request.fHelp || request.params.size() != 5)
         throw runtime_error(
-            "sendpqccommitment \"address\" amount \"algorithm\" \"public_key_hex\" \"signature_hex\"\n"
-            "\nBuild and broadcast TX_C (PQC commitment transaction) that sends coins to an address\n"
-            "and embeds a PQC OP_RETURN commitment with P2SH carrier output(s) for on-chain reveal.\n"
+            "sendpqccommitment \"address\" amount \"algorithm\" \"public_key_hex\" \"secret_key_hex\"\n"
+            "\nBuild TX_BASE paying amount to address, sign its input 0 signature hash with the PQC\n"
+            "secret key, then build and broadcast TX_C: TX_BASE with the carrier cost taken from the\n"
+            "change output, followed by the PQC commitment output and the version 2 carrier outputs.\n"
+            "The secret key is used for this one signature and is not stored. Only P2PKH coins with\n"
+            "compressed keys are spent.\n"
             "\nArguments:\n"
-            "1. \"address\"           (string, required) The recipient Dogecoin address.\n"
-            "2. amount               (numeric, required) The amount to send in DOGE.\n"
-            "3. \"algorithm\"         (string, required) PQC algorithm: falcon512|flc1, dilithium2|dil2"
-#ifdef ENABLE_LIBOQS_RACCOON
-            ", or raccoong44|rcg4"
-#endif
-            ".\n"
-            "4. \"public_key_hex\"    (string, required) PQC public key bytes, hex encoded.\n"
-            "5. \"signature_hex\"     (string, required) PQC signature bytes, hex encoded.\n"
+            "1. \"address\"           (string, required) The dogecoin address to send to.\n"
+            "2. amount              (numeric or string, required) The amount in " + CURRENCY_UNIT + " to send.\n"
+            "3. \"algorithm\"         (string, required) " + std::string(PQC_ALGORITHM_HELP) + "\n"
+            "4. \"public_key_hex\"    (string, required) PQC public key.\n"
+            "5. \"secret_key_hex\"    (string, required) PQC secret key.\n"
             "\nResult:\n"
-            "\"txid\"                 (string) The TX_C transaction id.\n"
+            "{\n"
+            "  \"txid\": \"hex\",          (string) The TX_C transaction id\n"
+            "  \"sighash\": \"hex\",       (string) The TX_BASE input 0 signature hash that was signed\n"
+            "  \"public_key\": \"hex\",    (string) PQC public key, for sendpqcreveal\n"
+            "  \"signature\": \"hex\",     (string) PQC signature, for sendpqcreveal\n"
+            "  \"commitment\": \"hex\",    (string) SHA256(public_key || signature)\n"
+            "  \"restore_index\": n,     (numeric) TX_BASE output that carries the carrier cost\n"
+            "  \"parts\": n              (numeric) Number of carrier outputs\n"
+            "}\n"
             "\nExamples:\n"
-            + HelpExampleCli("sendpqccommitment", "\"DRF7yvmFHR5gMXRtijkbkPzmLYnMfTYMGZ\" 4.0 \"falcon512\" \"<pubkey_hex>\" \"<sig_hex>\"")
-            + HelpExampleRpc("sendpqccommitment", "\"DRF7yvmFHR5gMXRtijkbkPzmLYnMfTYMGZ\", 4.0, \"falcon512\", \"<pubkey_hex>\", \"<sig_hex>\"")
+            + HelpExampleCli("sendpqccommitment", "\"DRF7yvmFHR5gMXRtijkbkPzmLYnMfTYMGZ\" 4.0 \"mldsa44\" \"<pubkey_hex>\" \"<seckey_hex>\"")
         );
 
-    const std::string strAddress = request.params[0].get_str();
-    CAmount nAmount = AmountFromValue(request.params[1]);
-    const std::string algo = request.params[2].get_str();
-    const std::string pubkey_hex = request.params[3].get_str();
-    const std::string sig_hex = request.params[4].get_str();
-
-    CBitcoinAddress address(strAddress);
+    CBitcoinAddress address(request.params[0].get_str());
     if (!address.IsValid())
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid Dogecoin address");
-
+    const CAmount nAmount = AmountFromValue(request.params[1]);
     if (nAmount <= 0)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid amount");
-
     PQCCommitmentType type;
-    if (!ParsePQCCommitmentType(algo, type)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm. Use falcon512|flc1, dilithium2|dil2"
-#ifdef ENABLE_LIBOQS_RACCOON
-            ", or raccoong44|rcg4"
-#endif
-            ".");
-    }
+    if (!ParsePQCCommitmentType(request.params[2].get_str(), type))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQC algorithm.");
+    if (!IsHex(request.params[3].get_str()) || !IsHex(request.params[4].get_str()))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and secret_key_hex must be valid hex strings.");
+    const std::vector<unsigned char> pubkey = ParseHex(request.params[3].get_str());
+    std::vector<unsigned char> seckey = ParseHex(request.params[4].get_str());
+    PQCSecretCleanser cleanser(seckey);
+    if (CTxOut(nAmount, GetScriptForDestination(address.Get())).IsDust(nHardDustLimit))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction amount too small");
 
-    if (!IsHex(pubkey_hex) || !IsHex(sig_hex))
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex must be valid hex strings.");
+    const size_t maxSig = PQCMaxSignatureLength(type);
+    const uint8_t parts = PQCCarrierPartsNeeded(pubkey.size() + maxSig);
+    if (pubkey.empty() || maxSig == 0 || parts == 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQC public key");
+    const CAmount carrierCost = (CAmount)parts * PQC_CARRIER_OUTPUT_VALUE;
 
-    const std::vector<unsigned char> pubkey = ParseHex(pubkey_hex);
-    const std::vector<unsigned char> signature = ParseHex(sig_hex);
-
-    if (pubkey.empty() || signature.empty())
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex and signature_hex must be non-empty.");
-
-    // Compute PQC commitment hash
-    uint256 commitment;
-    if (!PQCComputeCommitment(pubkey, signature, commitment))
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Failed to compute PQC commitment from public_key_hex and signature_hex.");
-
-    // Build OP_RETURN commitment script
-    CScript commitScript;
-    if (!PQCBuildCommitmentScript(type, commitment, commitScript))
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to build PQC commitment script.");
-
-    // Determine number of P2SH carrier outputs needed
-    size_t payloadSize = pubkey.size() + signature.size();
-    uint8_t partsNeeded = PQCCarrierPartsNeeded(payloadSize);
-    if (partsNeeded == 0) partsNeeded = 1;
-
-    // Build P2SH carrier scriptPubKey
-    CScript carrierScriptPubKey;
-    if (!PQCBuildCarrierScriptPubKey(carrierScriptPubKey))
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to build carrier scriptPubKey.");
-
-    // Build vecSend: payment + OP_RETURN commitment + carrier output(s)
-    std::vector<CRecipient> vecSend;
-    vecSend.push_back({GetScriptForDestination(address.Get()), nAmount, false});
-    vecSend.push_back({commitScript, 0, false});
-    for (uint8_t p = 0; p < partsNeeded; ++p)
-        vecSend.push_back({carrierScriptPubKey, PQC_CARRIER_OUTPUT_VALUE, false}); // 1 DOGE per part
-
+    LOCK2(cs_main, pwalletMain->cs_wallet);
     EnsureWalletIsUnlocked();
 
-    CWalletTx wtxNew;
-    wtxNew.fTimeReceivedIsTxTime = true;
+    // Inputs: P2PKH coins with compressed keys, largest first. Input 0 must be one.
+    std::vector<COutput> coins;
+    pwalletMain->AvailableCoins(coins, true);
+    std::vector<COutput> usable;
+    for (const COutput& out : coins) {
+        txnouttype outType;
+        std::vector<std::vector<unsigned char> > solutions;
+        CPubKey pub;
+        if (!out.fSpendable || !Solver(out.tx->tx->vout[out.i].scriptPubKey, outType, solutions) ||
+            outType != TX_PUBKEYHASH || !pwalletMain->GetPubKey(CKeyID(uint160(solutions[0])), pub) ||
+            !pub.IsCompressed())
+            continue;
+        usable.push_back(out);
+    }
+    std::sort(usable.begin(), usable.end(), [](const COutput& a, const COutput& b) {
+        return a.tx->tx->vout[a.i].nValue > b.tx->tx->vout[b.i].nValue;
+    });
+
     CReserveKey reservekey(pwalletMain);
-    CAmount nFeeRequired = 0;
-    int nChangePosRet = -1;
-    std::string strFailReason;
+    CPubKey changeKey;
+    if (!reservekey.GetReservedKey(changeKey))
+        throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first");
 
-    if (!pwalletMain->CreateTransaction(vecSend, wtxNew, reservekey, nFeeRequired, nChangePosRet, strFailReason))
-        throw JSONRPCError(RPC_WALLET_ERROR, strFailReason);
+    // TX_BASE: payment at 0 and change at 1. The fee is sized for TX_C, which spends the same inputs.
+    static const uint8_t RESTORE_INDEX = 1;
+    CMutableTransaction base;
+    base.nVersion = 1;
+    base.vout.push_back(CTxOut(nAmount, GetScriptForDestination(address.Get())));
+    base.vout.push_back(CTxOut(0, GetScriptForDestination(changeKey.GetID())));
+    // The fee depends on the outputs as well as the size, so price a transaction shaped like TX_C.
+    const CAmount minChange = std::max(nDustLimit, CWallet::discardThreshold);
+    CMutableTransaction shape(base);
+    shape.vout[RESTORE_INDEX].nValue = minChange;
+    shape.vout.push_back(CTxOut(0, CScript() << OP_RETURN << std::vector<unsigned char>(36)));
+    shape.vout.resize(shape.vout.size() + parts, CTxOut(PQC_CARRIER_OUTPUT_VALUE, GetScriptForDestination(CScriptID())));
+    CAmount total = 0, fee = 0;
+    bool funded = false;
+    for (const COutput& out : usable) {
+        base.vin.push_back(CTxIn(COutPoint(out.tx->GetHash(), out.i)));
+        total += out.tx->tx->vout[out.i].nValue;
+        const unsigned int txcBytes = 10 + 148 * base.vin.size() + 34 * 2 + 47 + 32 * parts;
+        fee = CWallet::GetMinimumFee(shape, txcBytes, nTxConfirmTarget, mempool);
+        // The change must cover the carrier cost and still not be dust in TX_C.
+        if (total >= nAmount + fee + carrierCost + minChange) {
+            funded = true;
+            break;
+        }
+    }
+    if (!funded)
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient compressed-key P2PKH funds for the amount, carrier outputs and fee");
+    base.vout[RESTORE_INDEX].nValue = total - nAmount - fee;
 
-    CValidationState state;
-    if (!pwalletMain->CommitTransaction(wtxNew, reservekey, g_connman.get(), state)) {
-        throw JSONRPCError(RPC_WALLET_ERROR,
-            strprintf("Transaction commit failed: %s", state.GetRejectReason()));
+    const CWalletTx& prev0 = pwalletMain->mapWallet.at(base.vin[0].prevout.hash);
+    const CTxOut& spent0 = prev0.tx->vout[base.vin[0].prevout.n];
+    const uint256 sighash = SignatureHash(spent0.scriptPubKey, base, 0, SIGHASH_ALL, spent0.nValue, SIGVERSION_BASE);
+
+    std::vector<unsigned char> signature;
+    const bool mldsa = type == PQCCommitmentType::DILITHIUM2;
+    const bool signedOk = mldsa ? PQCSignCommitmentV1(seckey, sighash.begin(), 32, signature)
+                                : PQCSign(type, seckey, sighash.begin(), 32, signature);
+    if (!signedOk)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "PQC signing failed: check the secret key");
+    if (!(mldsa ? PQCVerifyCommitmentV1(pubkey, sighash.begin(), 32, signature)
+                : PQCVerify(type, pubkey, sighash.begin(), 32, signature)))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "public_key_hex does not match secret_key_hex");
+    if (PQCCarrierPartsNeeded(pubkey.size() + signature.size()) != parts)
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Unexpected PQC signature size");
+
+    uint256 commitment;
+    CScript commitScript;
+    if (!PQCComputeCommitment(pubkey, signature, commitment) || !PQCBuildCommitmentScript(type, commitment, commitScript))
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to build PQC commitment script.");
+
+    txnouttype spentType;
+    std::vector<std::vector<unsigned char> > spentSolutions;
+    CPubKey senderPub;
+    if (!Solver(spent0.scriptPubKey, spentType, spentSolutions) ||
+        !pwalletMain->GetPubKey(CKeyID(uint160(spentSolutions[0])), senderPub))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Missing key for input 0");
+    const std::vector<unsigned char> senderKey(senderPub.begin(), senderPub.end());
+
+    CMutableTransaction txc(base);
+    txc.vout[RESTORE_INDEX].nValue -= carrierCost;
+    txc.vout.push_back(CTxOut(0, commitScript));
+    for (uint8_t p = 0; p < parts; ++p) {
+        CScript redeem;
+        if (!PQCBuildCarrierPartRedeemScriptV2(type, pubkey, signature, p, RESTORE_INDEX, senderKey, redeem))
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to build carrier redeem script.");
+        txc.vout.push_back(CTxOut(PQC_CARRIER_OUTPUT_VALUE, GetScriptForDestination(CScriptID(redeem))));
     }
 
-    uint256 txcHash = wtxNew.GetHash();
-    LogPrintf("PQC RPC: TX_C broadcast: %s (commitment %s)\n", txcHash.GetHex(), commitment.GetHex());
-    return txcHash.GetHex();
+    const CTransaction txcConst(txc);
+    for (unsigned int i = 0; i < txc.vin.size(); ++i) {
+        const CWalletTx& prev = pwalletMain->mapWallet.at(txc.vin[i].prevout.hash);
+        const CTxOut& spent = prev.tx->vout[txc.vin[i].prevout.n];
+        SignatureData sigdata;
+        if (!ProduceSignature(TransactionSignatureCreator(pwalletMain, &txcConst, i, spent.nValue, SIGHASH_ALL),
+                              spent.scriptPubKey, sigdata))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Signing transaction failed");
+        UpdateTransaction(txc, i, sigdata);
+    }
+    if (!PQCCheckInput0(CTransaction(txc), spent0.scriptPubKey))
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "TX_C input 0 is not a SIGHASH_ALL compressed-key P2PKH spend");
+
+    CWalletTx wtx;
+    wtx.fTimeReceivedIsTxTime = true;
+    wtx.BindWallet(pwalletMain);
+    wtx.fFromMe = true;
+    wtx.SetTx(MakeTransactionRef(std::move(txc)));
+    CommitPQCTransaction(wtx, reservekey);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", wtx.GetHash().GetHex());
+    result.pushKV("sighash", HexStr(sighash.begin(), sighash.end()));
+    result.pushKV("public_key", HexStr(pubkey));
+    result.pushKV("signature", HexStr(signature));
+    result.pushKV("commitment", HexStr(commitment.begin(), commitment.end()));
+    result.pushKV("restore_index", (int)RESTORE_INDEX);
+    result.pushKV("parts", (int)parts);
+    return result;
 }
 #endif // ENABLE_LIBOQS
 
@@ -3610,8 +3729,9 @@ static const CRPCCommand commands[] =
     { "wallet",             "signmessage",              &signmessage,              true,   {"address","message"} },
 #if ENABLE_LIBOQS
     { "wallet",             "generatepqccommitment",    &generatepqccommitment,    true,   {"algorithm","public_key_hex","signature_hex"} },
-    { "wallet",             "sendpqccommitment",        &sendpqccommitment,        false,  {"address","amount","algorithm","public_key_hex","signature_hex"} },
-    { "wallet",             "sendpqcreveal",            &sendpqcreveal,            false,  {"txc_txid","algorithm","public_key_hex","signature_hex"} },
+    { "wallet",             "sendpqccommitment",        &sendpqccommitment,        false,  {"address","amount","algorithm","public_key_hex","secret_key_hex"} },
+    { "wallet",             "sendpqcreveal",            &sendpqcreveal,            false,  {"txc_txid","public_key_hex","signature_hex"} },
+    { "wallet",             "generatepqckeypair",       &generatepqckeypair,       true,   {"algorithm"} },
 #endif
     { "wallet",             "walletlock",               &walletlock,               true,   {} },
     { "wallet",             "walletpassphrasechange",   &walletpassphrasechange,   true,   {"oldpassphrase","newpassphrase"} },

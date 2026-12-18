@@ -7,6 +7,7 @@ NO_QT ?=
 NO_WALLET ?=
 NO_UPNP ?=
 NO_PQC ?=
+PQC ?=
 RACCOON_G ?=
 AVX2 ?=
 FALLBACK_DOWNLOAD_PATH ?= https://depends.dogecoincore.org
@@ -95,11 +96,13 @@ $(host_arch)_$(host_os)_id_string+=$(shell $(host_STRIP) --version 2>/dev/null)
 qt_packages_$(NO_QT) = $(qt_packages) $(qt_$(host_os)_packages) $(qt_$(host_arch)_$(host_os)_packages)
 wallet_packages_$(NO_WALLET) = $(wallet_packages)
 upnp_packages_$(NO_UPNP) = $(upnp_packages)
-pqc_packages_$(NO_PQC) = $(pqc_packages)
+ifeq ($(NO_PQC),)
+pqc_packages_$(PQC) = $(pqc_packages)
+endif
 raccoon_g_packages_$(RACCOON_G) = $(raccoon_g_packages)
 avx2_packages_$(AVX2) = $(avx2_$(host_arch)_$(host_os)_packages)
 
-packages += $($(host_arch)_$(host_os)_packages) $($(host_os)_packages) $(avx2_packages_1) $(qt_packages_) $(wallet_packages_) $(upnp_packages_) $(pqc_packages_) $(raccoon_g_packages_y)
+packages += $($(host_arch)_$(host_os)_packages) $($(host_os)_packages) $(avx2_packages_1) $(qt_packages_) $(wallet_packages_) $(upnp_packages_) $(pqc_packages_1) $(raccoon_g_packages_y)
 native_packages += $($(host_arch)_$(host_os)_native_packages) $($(host_os)_native_packages)
 
 ifneq ($(qt_packages_),)

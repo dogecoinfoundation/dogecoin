@@ -199,7 +199,10 @@ if ENABLE_RACCOON_G
 test_test_dogecoin_LDADD += $(LIBDOGECOIN_RACCOON_G) $(RACCOON_G_LIBS)
 endif
 test_test_dogecoin_LDADD += $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS)
-test_test_dogecoin_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS) -static
+test_test_dogecoin_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+if !ENABLE_RACCOON_G
+test_test_dogecoin_LDFLAGS += -static
+endif
 
 if ENABLE_ZMQ
 test_test_dogecoin_LDADD += $(ZMQ_LIBS)
