@@ -255,18 +255,25 @@ AC_ARG_WITH([bip39],
 
 AC_ARG_WITH([liboqs],
   [AS_HELP_STRING([--with-liboqs],
-  [enable liboqs support with upstream liboqs (Falcon-512 and Dilithium2 only; default is no)])],
+  [enable liboqs support with upstream liboqs (Falcon-512 and ML-DSA-44; default is no)])],
   [use_liboqs=$withval],
   [use_liboqs=no])
 
-AC_ARG_WITH([liboqs-raccoon],
-  [AS_HELP_STRING([--with-liboqs-raccoon],
-  [enable liboqs support with edtubbs/liboqs fork (adds Raccoon-G-44; default is no)])],
-  [use_liboqs_raccoon=$withval],
-  [use_liboqs_raccoon=no])
+AC_ARG_WITH([raccoon-g],
+  [AS_HELP_STRING([--with-raccoon-g],
+  [enable the in-tree Raccoon-G-44 port under src/raccoon_g/ (also enables liboqs; requires GMP and MPFR; default is no)])],
+  [use_raccoon_g=$withval],
+  [use_raccoon_g=no])
 
-dnl --with-liboqs-raccoon implies --with-liboqs
-if test "x$use_liboqs_raccoon" = "xyes"; then
+if test "x$use_raccoon_g" = "xyes"; then
+  dnl Raccoon-G uses __uint128_t for wide modular arithmetic. Check this
+  dnl before dependency discovery so unsupported compilers fail promptly.
+  AC_CHECK_TYPES([__uint128_t], [],
+    [AC_MSG_ERROR([Raccoon-G requires compiler support for __uint128_t])],
+    [[#include <stdint.h>]])
+
+  dnl Make sure liboqs is discovered below, before the feature conditionals
+  dnl and defines are emitted later in configure.
   use_liboqs=yes
 fi
 
@@ -429,7 +436,9 @@ case $host in
 
      # -static is interpreted by libtool, where it has a different meaning.
      # In libtool-speak, it's -all-static.
-     AX_CHECK_LINK_FLAG([[-static]],[LIBTOOL_APP_LDFLAGS="$LIBTOOL_APP_LDFLAGS -all-static"])
+     if test "x$use_raccoon_g" != "xyes"; then
+       AX_CHECK_LINK_FLAG([[-static]],[LIBTOOL_APP_LDFLAGS="$LIBTOOL_APP_LDFLAGS -all-static"])
+     fi
 
      AC_PATH_PROG([MAKENSIS], [makensis], none)
      if test x$MAKENSIS = xnone; then
@@ -1044,21 +1053,34 @@ else
   fi
 fi
 
-dnl liboqs support (--with-liboqs or --with-liboqs-raccoon)
+dnl liboqs support (--with-liboqs)
 if test "x$use_liboqs" = "xyes"; then
   DOGECOIN_REQUIRE_EXPERIMENTAL
   if test "x$liboqs_found" != "xyes"; then
-    AC_MSG_ERROR([liboqs support requested but liboqs was not found])
+    AC_MSG_ERROR([liboqs support requested but liboqs was not found; install liboqs or build depends with PQC=1 and use its prefix])
   fi
   AC_DEFINE([ENABLE_LIBOQS],[1],[Define to 1 to enable liboqs support])
 else
   AC_DEFINE([ENABLE_LIBOQS],[0],[Define to 1 to enable liboqs support])
 fi
 
-dnl --with-liboqs-raccoon adds Raccoon-G-44 support
-if test "x$use_liboqs_raccoon" = "xyes"; then
-  AC_DEFINE([ENABLE_LIBOQS_RACCOON],[1],[Define to 1 to enable Raccoon-G-44 via edtubbs/liboqs fork])
+dnl --with-raccoon-g enables the in-tree Raccoon-G-44 C port under src/raccoon_g/.
+dnl It requires GMP and MPFR for the rounded Gaussian sampler.
+RACCOON_G_LIBS=
+if test "x$use_raccoon_g" = "xyes"; then
+  DOGECOIN_REQUIRE_EXPERIMENTAL
+  AC_CHECK_HEADER([gmp.h],[],[AC_MSG_ERROR([gmp.h not found; install libgmp-dev or build with depends RACCOON_G=y])])
+  AC_CHECK_LIB([gmp],[__gmpz_init],[RACCOON_G_LIBS="-lgmp $RACCOON_G_LIBS"],
+               [AC_MSG_ERROR([libgmp not found; install libgmp-dev or build with depends RACCOON_G=y])])
+  AC_CHECK_HEADER([mpfr.h],[],[AC_MSG_ERROR([mpfr.h not found; install libmpfr-dev or build with depends RACCOON_G=y])])
+  AC_CHECK_LIB([mpfr],[mpfr_init2],[RACCOON_G_LIBS="-lmpfr $RACCOON_G_LIBS"],
+               [AC_MSG_ERROR([libmpfr not found; install libmpfr-dev or build with depends RACCOON_G=y])],[-lgmp])
+  AC_DEFINE([ENABLE_RACCOON_G],[1],[Define to 1 to enable the in-tree Raccoon-G-44 C port])
+  dnl ENABLE_LIBOQS_RACCOON is the Raccoon-G-44 visibility gate used across
+  dnl src/pqc, src/qt, src/wallet, and src/test.
+  AC_DEFINE([ENABLE_LIBOQS_RACCOON],[1],[Define to 1 to enable Raccoon-G-44 (in-tree port)])
 fi
+AC_SUBST([RACCOON_G_LIBS])
 
 if test x$intel_avx2 = xyes; then
   DOGECOIN_REQUIRE_EXPERIMENTAL
@@ -1305,7 +1327,8 @@ AM_CONDITIONAL([ENABLE_BENCH],[test x$use_bench = xyes])
 AM_CONDITIONAL([USE_QRCODE], [test x$use_qr = xyes])
 AM_CONDITIONAL([USE_BIP39],[test x$use_bip39 = xyes])
 AM_CONDITIONAL([ENABLE_LIBOQS], [test x$use_liboqs = xyes])
-AM_CONDITIONAL([ENABLE_LIBOQS_RACCOON], [test x$use_liboqs_raccoon = xyes])
+AM_CONDITIONAL([ENABLE_LIBOQS_RACCOON], [test x$use_raccoon_g = xyes])
+AM_CONDITIONAL([ENABLE_RACCOON_G], [test x$use_raccoon_g = xyes])
 AM_CONDITIONAL([USE_LCOV],[test x$use_lcov = xyes])
 AM_CONDITIONAL([GLIBC_BACK_COMPAT],[test x$use_glibc_compat = xyes])
 AM_CONDITIONAL([HARDEN],[test x$use_hardening = xyes])
@@ -1455,10 +1478,8 @@ if test x$allow_experimental = xyes; then
     echo "    ARMV82_CXXFLAGS = $ARMV82_CXXFLAGS"
     echo "    LIB BIP39     = $use_lib"
     echo "    BIP39         = $use_bip39"
-    echo "    with liboqs   = $use_liboqs"
-    if test x$use_liboqs = xyes; then
-        echo "      raccoon     = $use_liboqs_raccoon"
-    fi
+    echo "    with liboqs    = $use_liboqs"
+    echo "    with raccoon-g = $use_raccoon_g"
 fi
 echo
 echo "  target os     = $TARGET_OS"

@@ -379,7 +379,7 @@ void BitcoinGUI::createActions()
     backupWalletAction = new QAction(platformStyle->TextColorIcon(":/icons/filesave"), tr("&Backup Wallet..."), this);
     backupWalletAction->setStatusTip(tr("Backup wallet to another location"));
     backupWalletEncryptedAction = new QAction(platformStyle->TextColorIcon(":/icons/lock_closed"), tr("Backup Wallet (PQC Envelope)..."), this);
-    backupWalletEncryptedAction->setStatusTip(tr("Backup wallet with double encryption (AES-256-CBC + ML-KEM-768)"));
+    backupWalletEncryptedAction->setStatusTip(tr("Backup wallet in an authenticated, passphrase-protected envelope"));
     restoreWalletEncryptedAction = new QAction(platformStyle->TextColorIcon(":/icons/open"), tr("Restore Wallet (PQC Envelope)..."), this);
     restoreWalletEncryptedAction->setStatusTip(tr("Decrypt and restore a PQC envelope wallet backup"));
     pqcSignatureDialogAction = new QAction(platformStyle->TextColorIcon(":/icons/edit"), tr("Manage &PQC Keys..."), this);

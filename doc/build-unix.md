@@ -59,6 +59,9 @@ contains exact, tested versions of all dependencies. To create binaries that are
 using only fully tested dependencies, see the documentation in the
 [depends directory](../depends/README.md) and the
 [Release process documentation](release-process.md).
+The default depends build omits liboqs. For experimental liboqs support, use
+`PQC=1` when building depends and follow the configure instructions in the
+[depends README](../depends/README.md).
 
 ### Ubuntu & Debian example
 

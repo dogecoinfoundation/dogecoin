@@ -15,8 +15,12 @@ script (`6a24 + tag + commitment`), and returns non-zero if `commitment_hex` or
 
 On-chain testnet checkpoint scan (starts `dogecoind -testnet -checkpoints=1`,
 waits for sync, finds `txid` at `height`, and verifies computed PQC script in
-the transaction outputs). You can provide either direct Core end-to-end fields
-or an optional key/value `--log-file`:
+the transaction outputs). This is a manual, network-dependent tool, not an RPC
+regression test; its
+self-contained helper tests can be run with
+`qa/pull-tester/rpc-tests.py pqc_testnet_checkpoint_scan_test`.
+You can provide either direct Core end-to-end fields or an optional key/value
+`--log-file`:
 
 ```
 python3 qa/rpc-tests/pqc_testnet_checkpoint_scan.py \

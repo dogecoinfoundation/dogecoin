@@ -31,6 +31,9 @@ EXPERIMENTAL_FEATURE
 #include "primitives/transaction.h"
 #include "random.h"
 #include "script/script.h"
+#if ENABLE_LIBOQS
+#include "script/interpreter.h"
+#endif
 #include "script/sigcache.h"
 #include "script/standard.h"
 #include "timedata.h"
@@ -99,6 +102,45 @@ CTxMemPool mempool(::minRelayTxFeeRate);
  */
 static bool IsSuperMajority(int minVersion, const CBlockIndex* pstart, unsigned nRequired, const Consensus::Params& consensusParams);
 static void CheckBlockIndex(const Consensus::Params& consensusParams);
+
+#if ENABLE_LIBOQS
+static bool GetPQCInput0Prevout(const CTransaction& txc, const uint256& txcBlockHash,
+                                const Consensus::Params& consensus, CTxOut& output)
+{
+    if (txc.vin.empty()) return false;
+    LOCK(cs_main);
+    const COutPoint& prevout = txc.vin[0].prevout;
+    const CCoins* coins = pcoinsTip->AccessCoins(prevout.hash);
+    if (coins && coins->IsAvailable(prevout.n)) {
+        output = coins->vout[prevout.n];
+        return true;
+    }
+
+    CTransactionRef previous;
+    uint256 previousBlockHash;
+    if (GetTransaction(prevout.hash, previous, consensus, previousBlockHash, true) &&
+        previous && prevout.n < previous->vout.size()) {
+        output = previous->vout[prevout.n];
+        return true;
+    }
+
+    const auto it = mapBlockIndex.find(txcBlockHash);
+    if (it == mapBlockIndex.end() || !it->second || !chainActive.Contains(it->second) ||
+        !it->second->pprev || it->second->GetUndoPos().IsNull()) return false;
+    CBlock block;
+    CBlockUndo undo;
+    if (!ReadBlockFromDisk(block, it->second, consensus) ||
+        !UndoReadFromDisk(undo, it->second->GetUndoPos(), it->second->pprev->GetBlockHash()) ||
+        undo.vtxundo.size() + 1 != block.vtx.size()) return false;
+    for (size_t i = 1; i < block.vtx.size(); ++i) {
+        if (block.vtx[i]->GetHash() == txc.GetHash() && !undo.vtxundo[i - 1].vprevout.empty()) {
+            output = undo.vtxundo[i - 1].vprevout[0].txout;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 /** Constant stuff for coinbase transactions we create: */
 CScript COINBASE_FLAGS;
@@ -1046,31 +1088,101 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         }
 
 #if ENABLE_LIBOQS
-        PQCCommitmentType pqc_type;
-        uint256 pqc_commitment;
-        uint32_t pqc_output_index = 0;
-        if (PQCExtractCommitmentFromTx(tx, pqc_type, pqc_commitment, pqc_output_index)) {
-            // Carrier mode validation (P2SH carrier scriptSig)
-            PQCCommitmentType carrier_type;
-            uint32_t carrier_input_index = 0;
-            uint16_t carrier_pk_len = 0;
-            uint16_t carrier_sig_len = 0;
-            if (PQCValidateCommitmentFromCarrier(tx, pqc_commitment, carrier_type, carrier_input_index, carrier_pk_len, carrier_sig_len)) {
-                LogPrint("mempool", "PQC commitment validated via carrier for mempool tx %s: type=%s vout=%u carrier_vin=%u pk_len=%u sig_len=%u commitment=%s\n",
-                    hash.ToString(), PQCCommitmentTypeToString(carrier_type), pqc_output_index, carrier_input_index,
-                    carrier_pk_len, carrier_sig_len, pqc_commitment.GetHex());
-                // Extract PQC key material for informational logging
-                std::vector<unsigned char> pqc_pubkey, pqc_sig;
-                if (PQCExtractKeyMaterialFromCarrier(tx, carrier_type, pqc_pubkey, pqc_sig)) {
-                    LogPrint("mempool", "PQC carrier key material extracted for tx %s: algorithm=%s pk_len=%u sig_len=%u pk_prefix=%s sig_prefix=%s (signature verification requires signing message)\n",
-                        hash.ToString(), PQCGetOQSAlgorithmName(carrier_type) ? PQCGetOQSAlgorithmName(carrier_type) : "unknown",
-                        pqc_pubkey.size(), pqc_sig.size(),
-                        HexStr(pqc_pubkey.begin(), pqc_pubkey.begin() + std::min((size_t)8, pqc_pubkey.size())),
-                        HexStr(pqc_sig.begin(), pqc_sig.begin() + std::min((size_t)8, pqc_sig.size())));
-                }
+        bool hasCarrierInput = false;
+        bool consistentCarrierInputs = true;
+        uint256 txcHash;
+        for (const CTxIn& input : tx.vin) {
+            PQCCommitmentType detectedType;
+            if (!PQCDetectCarrierScriptSig(input.scriptSig, detectedType)) continue;
+            if (!hasCarrierInput) {
+                txcHash = input.prevout.hash;
+                hasCarrierInput = true;
+            } else if (input.prevout.hash != txcHash) {
+                consistentCarrierInputs = false;
+                break;
+            }
+        }
+
+        if (hasCarrierInput) {
+            if (!consistentCarrierInputs) {
+                LogPrint("mempool", "PQC reveal not verified for %s: carrier inputs reference different TX_C transactions\n",
+                         hash.ToString());
             } else {
-                LogPrint("mempool", "PQC commitment accepted without carrier match for mempool tx %s: type=%s vout=%u commitment=%s\n",
-                    hash.ToString(), PQCCommitmentTypeToString(pqc_type), pqc_output_index, pqc_commitment.GetHex());
+                CTransactionRef txcRef;
+                uint256 txcBlockHash;
+                if (!GetTransaction(txcHash, txcRef, Params().GetConsensus(0), txcBlockHash, true) ||
+                    !txcRef || txcBlockHash.IsNull()) {
+                    LogPrint("mempool", "PQC reveal not verified for %s: TX_C is unavailable or unconfirmed\n",
+                             hash.ToString());
+                } else {
+                    bool withinRevealWindow = false;
+                    {
+                        LOCK(cs_main);
+                        const auto block = mapBlockIndex.find(txcBlockHash);
+                        if (block != mapBlockIndex.end() && block->second) {
+                            const int64_t age =
+                                static_cast<int64_t>(chainActive.Height()) + 1 - block->second->nHeight;
+                            withinRevealWindow = age >= 1 && age <= 144;
+                        }
+                    }
+
+                    if (!withinRevealWindow) {
+                        LogPrint("mempool", "PQC reveal not verified for %s: TX_C is outside the 144-block reveal window\n",
+                                 hash.ToString());
+                    } else if ((*txcRef).vin.empty()) {
+                        LogPrint("mempool", "PQC reveal not verified for %s: TX_C has no inputs\n",
+                                 hash.ToString());
+                    } else {
+                        PQCCommitmentType pqcType;
+                        PQCCarrierHeader carrierHeader;
+                        std::vector<unsigned char> pqcPubkey, pqcSignature;
+                        CMutableTransaction txBaseMutable;
+                        CAmount carrierCost = 0;
+                        const bool reconstructed = PQCVerifyAndReconstructTxBaseV2(
+                            *txcRef, tx, pqcType, carrierHeader, pqcPubkey, pqcSignature,
+                            txBaseMutable, carrierCost);
+
+                        if (!reconstructed) {
+                            LogPrint("mempool", "PQC reveal not verified for %s: carrier structure or commitment mismatch\n",
+                                     hash.ToString());
+                        } else {
+                            CTxOut previousOutput;
+                            if (!GetPQCInput0Prevout(*txcRef, txcBlockHash,
+                                                     Params().GetConsensus(0), previousOutput)) {
+                                LogPrint("mempool", "PQC reveal not verified for %s: TX_C input 0 prevout is unavailable\n",
+                                         hash.ToString());
+                            } else if (txBaseMutable.vin.empty()) {
+                                LogPrint("mempool", "PQC reveal not verified for %s: reconstructed TX_BASE has no inputs\n",
+                                         hash.ToString());
+                            } else {
+                                txnouttype prevoutType;
+                                std::vector<std::vector<unsigned char>> prevoutSolutions;
+                                if (!Solver(previousOutput.scriptPubKey, prevoutType, prevoutSolutions) ||
+                                    prevoutType != TX_PUBKEYHASH ||
+                                    !PQCCheckInput0(*txcRef, previousOutput.scriptPubKey)) {
+                                    LogPrint("mempool", "PQC reveal not verified for %s: TX_C input 0 is not a matching SIGHASH_ALL P2PKH spend\n",
+                                             hash.ToString());
+                                } else {
+                                    const CTransaction txBase(txBaseMutable);
+                                    const uint256 sighash = SignatureHash(
+                                        previousOutput.scriptPubKey, txBase, 0, SIGHASH_ALL,
+                                        previousOutput.nValue, SIGVERSION_BASE);
+                                    const bool signatureValid = pqcType == PQCCommitmentType::DILITHIUM2
+                                        ? PQCVerifyCommitmentV1(pqcPubkey, sighash.begin(), 32, pqcSignature)
+                                        : PQCVerify(pqcType, pqcPubkey, sighash.begin(), 32, pqcSignature);
+                                    if (signatureValid) {
+                                        LogPrint("mempool", "PQC reveal signature verification PASSED: txr=%s txc=%s algorithm=%s sighash=%s\n",
+                                                 hash.ToString(), txcHash.ToString(),
+                                                 PQCCommitmentTypeToString(pqcType), sighash.GetHex());
+                                    } else {
+                                        LogPrint("mempool", "PQC reveal not verified for %s: PQC signature check failed\n",
+                                                 hash.ToString());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 #endif
@@ -2344,6 +2456,148 @@ struct ConnectTrace {
  * pblock) - if that is not intended, care must be taken to remove the last entry in
  * blocksConnected in case of failure.
  */
+#if ENABLE_LIBOQS
+bool VerifyPQCRevealInBlock(const CTransaction& txr, size_t txrPosition,
+                                   const CBlock& block, CBlockIndex* pindexNew,
+                                   const Consensus::Params& consensusParams,
+                                   std::string& result)
+{
+    uint256 txcHash;
+    bool hasCarrierInput = false;
+    for (const CTxIn& input : txr.vin) {
+        PQCCommitmentType detectedType;
+        if (!PQCDetectCarrierScriptSig(input.scriptSig, detectedType)) continue;
+        if (!hasCarrierInput) {
+            txcHash = input.prevout.hash;
+            hasCarrierInput = true;
+        } else if (input.prevout.hash != txcHash) {
+            result = strprintf("PQC reveal not verified: carrier inputs reference different TX_C transactions (txr=%s)",
+                               txr.GetHash().ToString());
+            return true;
+        }
+    }
+    if (!hasCarrierInput) return false;
+
+    CTransactionRef txc;
+    uint256 txcBlockHash;
+    int txcHeight = -1;
+    size_t txcPosition = 0;
+    for (size_t i = 1; i < block.vtx.size(); ++i) {
+        if (block.vtx[i]->GetHash() == txcHash) {
+            txc = block.vtx[i];
+            txcHeight = pindexNew->nHeight;
+            txcPosition = i;
+            break;
+        }
+    }
+    if (txc) {
+        if (txcPosition >= txrPosition) {
+            result = strprintf("PQC reveal not verified: TX_C does not precede TX_R in the block (txr=%s txc=%s)",
+                               txr.GetHash().ToString(), txcHash.ToString());
+            return true;
+        }
+    } else {
+        if (!GetTransaction(txcHash, txc, consensusParams, txcBlockHash, true) ||
+            !txc || txcBlockHash.IsNull()) {
+            result = strprintf("PQC reveal not verified: TX_C is unavailable or unconfirmed (txr=%s txc=%s)",
+                               txr.GetHash().ToString(), txcHash.ToString());
+            return true;
+        }
+        const auto txcBlock = mapBlockIndex.find(txcBlockHash);
+        if (txcBlock == mapBlockIndex.end() || !txcBlock->second) {
+            result = strprintf("PQC reveal not verified: TX_C block is unavailable (txr=%s txc=%s)",
+                               txr.GetHash().ToString(), txcHash.ToString());
+            return true;
+        }
+        txcHeight = txcBlock->second->nHeight;
+    }
+
+    const int64_t age = static_cast<int64_t>(pindexNew->nHeight) - txcHeight;
+    if (age < 0 || age > 144) {
+        result = strprintf("PQC reveal not verified: TX_C is outside the 144-block reveal window (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+        return true;
+    }
+    if (txc->vin.empty()) {
+        result = strprintf("PQC reveal not verified: TX_C has no inputs (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+        return true;
+    }
+
+    PQCCommitmentType pqcType;
+    PQCCarrierHeader carrierHeader;
+    std::vector<unsigned char> pqcPubkey, pqcSignature;
+    CMutableTransaction txBaseMutable;
+    CAmount carrierCost = 0;
+    if (!PQCVerifyAndReconstructTxBaseV2(*txc, txr, pqcType, carrierHeader,
+            pqcPubkey, pqcSignature, txBaseMutable, carrierCost)) {
+        result = strprintf("PQC reveal not verified: carrier structure or commitment mismatch (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+        return true;
+    }
+
+    const COutPoint& prevout = txc->vin[0].prevout;
+    CTransactionRef previousTx;
+    for (size_t i = 1; i < block.vtx.size(); ++i) {
+        if (block.vtx[i]->GetHash() == prevout.hash) {
+            if (i >= txcPosition && txcHeight == pindexNew->nHeight) {
+                result = strprintf("PQC reveal not verified: TX_C input parent does not precede TX_C (txr=%s txc=%s)",
+                                   txr.GetHash().ToString(), txcHash.ToString());
+                return true;
+            }
+            previousTx = block.vtx[i];
+            break;
+        }
+    }
+    CTxOut previousOutput;
+    if (previousTx) {
+        if (prevout.n >= previousTx->vout.size()) {
+            result = strprintf("PQC reveal not verified: TX_C input 0 prevout is invalid (txr=%s txc=%s)",
+                               txr.GetHash().ToString(), txcHash.ToString());
+            return true;
+        }
+        previousOutput = previousTx->vout[prevout.n];
+    } else {
+        if (!GetPQCInput0Prevout(*txc, txcBlockHash, consensusParams, previousOutput)) {
+            result = strprintf("PQC reveal not verified: TX_C input 0 prevout is unavailable (txr=%s txc=%s)",
+                               txr.GetHash().ToString(), txcHash.ToString());
+            return true;
+        }
+    }
+    if (txBaseMutable.vin.empty()) {
+        result = strprintf("PQC reveal not verified: TX_C input 0 prevout is invalid (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+        return true;
+    }
+
+    txnouttype prevoutType;
+    std::vector<std::vector<unsigned char>> prevoutSolutions;
+    if (!Solver(previousOutput.scriptPubKey, prevoutType, prevoutSolutions) ||
+        prevoutType != TX_PUBKEYHASH || !PQCCheckInput0(*txc, previousOutput.scriptPubKey)) {
+        result = strprintf("PQC reveal not verified: TX_C input 0 is not a matching SIGHASH_ALL P2PKH spend (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+        return true;
+    }
+
+    const CTransaction txBase(txBaseMutable);
+    const uint256 sighash = SignatureHash(previousOutput.scriptPubKey, txBase, 0,
+                                          SIGHASH_ALL, previousOutput.nValue,
+                                          SIGVERSION_BASE);
+    const bool signatureValid = pqcType == PQCCommitmentType::DILITHIUM2
+        ? PQCVerifyCommitmentV1(pqcPubkey, sighash.begin(), 32, pqcSignature)
+        : PQCVerify(pqcType, pqcPubkey, sighash.begin(), 32, pqcSignature);
+    if (!signatureValid) {
+        result = strprintf("PQC reveal not verified: PQC signature check failed (txr=%s txc=%s)",
+                           txr.GetHash().ToString(), txcHash.ToString());
+    } else {
+        result = strprintf("PQC reveal signature verification PASSED: txr=%s txc=%s algorithm=%s sighash=%s",
+                           txr.GetHash().ToString(), txcHash.ToString(),
+                           PQCCommitmentTypeToString(pqcType), sighash.GetHex());
+    }
+    return true;
+}
+#endif
+
 bool static ConnectTip(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace)
 {
     assert(pindexNew->pprev == chainActive.Tip());
@@ -2358,6 +2612,17 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
         connectTrace.blocksConnected.emplace_back(pindexNew, pblock);
     }
     const CBlock& blockConnecting = *connectTrace.blocksConnected.back().second;
+#if ENABLE_LIBOQS
+    std::vector<std::string> pqcRevealResults;
+    for (size_t i = 1; i < blockConnecting.vtx.size(); ++i) {
+        std::string result;
+        if (VerifyPQCRevealInBlock(*blockConnecting.vtx[i], i, blockConnecting,
+                                   pindexNew, chainparams.GetConsensus(pindexNew->nHeight),
+                                   result)) {
+            pqcRevealResults.push_back(result);
+        }
+    }
+#endif
     // Apply the block atomically to the chain state.
     int64_t nTime2 = GetTimeMicros(); nTimeReadFromDisk += nTime2 - nTime1;
     int64_t nTime3;
@@ -2381,6 +2646,11 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     // Write the chain state to disk, if necessary.
     if (!FlushStateToDisk(state, FLUSH_STATE_IF_NEEDED))
         return false;
+#if ENABLE_LIBOQS
+    for (const std::string& result : pqcRevealResults) {
+        LogPrint("validation", "%s\n", result);
+    }
+#endif
     int64_t nTime5 = GetTimeMicros(); nTimeChainState += nTime5 - nTime4;
     LogPrint("bench", "  - Writing chainstate: %.2fms [%.2fs]\n", (nTime5 - nTime4) * 0.001, nTimeChainState * 0.000001);
     // Remove conflicting transactions from the mempool.;

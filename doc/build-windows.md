@@ -155,6 +155,9 @@ make
 ## Depends system
 
 For further documentation on the depends system see [README.md](../depends/README.md) in the `depends/` directory.
+The commands above omit liboqs by default. To enable it in an experimental
+build, add `PQC=1` to the depends `make` command and use the configure options
+described in the [depends README](../depends/README.md).
 
 Installation
 -------------

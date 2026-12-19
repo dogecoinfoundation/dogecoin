@@ -203,6 +203,7 @@ BITCOIN_QT_H = \
   qt/recentrequeststablemodel.h \
   qt/rpcconsole.h \
   qt/sendcoinsdialog.h \
+  qt/pqccommitmentutil.h \
   qt/sendcoinsentry.h \
   qt/signverifymessagedialog.h \
   qt/splashscreen.h \
@@ -411,6 +412,9 @@ qt_dogecoin_qt_LDADD += $(LIBDOGECOIN_CLI) $(LIBDOGECOIN_COMMON) $(LIBDOGECOIN_U
   $(BOOST_LIBS) $(QT_LIBS) $(QT_DBUS_LIBS) $(QR_LIBS) $(BDB_LIBS)
 if ENABLE_LIBOQS
 qt_dogecoin_qt_LDADD += $(LIBOQS_LIBS)
+endif
+if ENABLE_RACCOON_G
+qt_dogecoin_qt_LDADD += $(LIBDOGECOIN_RACCOON_G) $(RACCOON_G_LIBS)
 endif
 qt_dogecoin_qt_LDADD += $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS) $(LIBSECP256K1) \
   $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS)
